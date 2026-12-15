@@ -21,20 +21,32 @@ class WakeListener:
         sample_rate: int,
         playing_evt: asyncio.Event,
         fsm: SpeakerStateMachine | None = None,
+        playback_active=None,
+        interrupt_playback=None,
         chime_freq_hz: float = 880.0,
         chime_ms: int = 140,
         chime_enable: bool = True,
+        wake_gate=None,
     ):
         self.loop = WakewordLoop(cfg, ww_q=wake_q, events_q=asyncio.Queue(maxsize=256))
         self.bus = bus
         self.playback_q = playback_q
         self.sample_rate = sample_rate
+        # wake_during_playback: both are None when the option is off.
+        #   playback_active():    True while the loudspeaker is (probably) sounding;
+        #                         the detector then uses its stricter threshold
+        #   interrupt_playback(): coroutine called on every wake word; it stops a
+        #                         reply that is playing and returns at once otherwise
+        self._interrupt_playback = interrupt_playback
+        self.loop.playing = playback_active
         self.events_q: asyncio.Queue[dict] = self.loop.events_q  # type: ignore[attr-defined]
         self.playing_evt = playing_evt
         self.fsm = fsm or SpeakerStateMachine()
         self.log = logging.getLogger("speaker.wake")
         self._chime_enable = chime_enable
         self._chime_pcm = self._build_chime(chime_freq_hz, chime_ms)
+        self._chime_ms = int(chime_ms)
+        self._wake_gate = wake_gate  # WakePreroll when wake_fast_start is on, else None
 
     def _build_chime(self, freq: float, ms: int) -> bytes:
         dur_s = max(0.01, ms / 1000.0)
@@ -77,6 +89,13 @@ class WakeListener:
                 if evt.get("type") == "wake":
                     score = float(evt.get("score", 0.0))
                     ts = float(evt.get("ts", time.monotonic()))
+                    if self._interrupt_playback is not None:
+                        # wake_during_playback: stop a reply that is playing, then
+                        # handle this as a normal wake.
+                        try:
+                            await self._interrupt_playback()
+                        except Exception as exc:
+                            self.log.warning("playback interrupt failed: %r", exc)
                     if self.playing_evt.is_set():
                         # Ignore wakes triggered by our own playback
                         self.log.debug("wake ignored: playback active score=%.3f", score)
@@ -92,11 +111,15 @@ class WakeListener:
                             continue
                         try:
                             _, pcm, sr, is_last = self._chime()
+                            if self._wake_gate is not None:
+                                self._wake_gate.chime_started(time.monotonic(), self._chime_ms)
                             await self.playback_q.put((chime_id, pcm, sr, is_last))
                         except Exception as exc:
                             self.log.warning("chime enqueue failed: %r", exc)
-                        # Wait for chime playback to finish (best-effort)
-                        await self._wait_for_playback_complete(chime_id, timeout=2.0)
+                        # Wait for chime playback to finish (best-effort). The fast wake
+                        # start does not wait: capture begins while the chime plays.
+                        if self._wake_gate is None:
+                            await self._wait_for_playback_complete(chime_id, timeout=2.0)
                     self.log.info("wake detected score=%.3f", score)
                     await self.bus.publish(WakewordEvent(score=score, ts=ts), topic="control")
                     await self.fsm.force(SpeakerState.IDLE)
