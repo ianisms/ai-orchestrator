@@ -20,3 +20,12 @@
 # TTS_MIN_CHUNK_WORDS: 16
 # TTS_NORMALIZE_ENABLED: true
 # TTS_NORMALIZE_TIMEOUT_MS: 150
+
+# Fallbacks for requests that do not pass these parameters (direct calls to /api/tts/stream).
+# The orchestrator passes its own values from /ai/server/config/config.yaml on every request,
+# so these four do not affect what the assistant says. Moved here unchanged from
+# docker-compose.yaml; delete them to fall back to the values in the global file.
+TTS_TARGET_PEAK: 0.50
+TTS_HIGHPASS_HZ: 40
+TTS_FADE_MS: 20
+TTS_TAIL_MS: 80

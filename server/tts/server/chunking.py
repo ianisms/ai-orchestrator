@@ -1,10 +1,24 @@
+import asyncio
 import logging
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Tuple, Optional, Dict
+
+from server.normalize import normalize_text
+from server.prosody import parse_prosody, resolve_prosody
 
 _LOG = logging.getLogger("tts.chunking")
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ProsodyChunk:
+    text: str
+    opts: dict[str, float] = field(default_factory=dict)
+    pause_before_ms: int = 0
 
 # Cached per-group data: {group_name: (map, compiled_regex)}
 _GROUP_DATA: dict[str, tuple[dict[str, str], re.Pattern]] | None = None
@@ -139,24 +153,21 @@ def _int_or_default(val, default: int) -> int:
     return default if val is None else int(val)
 
 
-def smart_chunks(
+# ---------------------------------------------------------------------------
+# Sub-chunking helper (extracted from original smart_chunks logic)
+# ---------------------------------------------------------------------------
+
+def _sub_chunk(
     text: str,
-    max_chars: int = 900,
-    opts: Optional[Dict] = None,
-) -> List[Tuple[str, int]]:
-    opts = opts or {}
-
-    env_min_chars = int(os.getenv("TTS_MIN_CHUNK_CHARS", "35"))
-    env_min_words = int(os.getenv("TTS_MIN_CHUNK_WORDS", "5"))
-
-    min_chars = _int_or_default(opts.get("min_chunk_chars"), env_min_chars)
-    min_words = _int_or_default(opts.get("min_chunk_words"), env_min_words)
-
-    # Sentence split
+    max_chars: int,
+    min_chars: int,
+    min_words: int,
+) -> list[str]:
+    """Split *text* into sentence-aligned chunks, merging tiny ones."""
     parts = re.split(r"(?<=[.!?])\s+", (text or "").strip())
     parts = [p.strip() for p in parts if p.strip()]
 
-    chunks: List[str] = []
+    chunks: list[str] = []
 
     for p in parts:
         if len(p) <= max_chars:
@@ -174,11 +185,97 @@ def smart_chunks(
                 chunks.append(buf)
 
     # Merge tiny chunks
-    merged: List[Tuple[str, int]] = []
+    merged: list[str] = []
     for c in chunks:
         if merged and (len(c) < min_chars or len(c.split()) < min_words):
-            merged[-1] = (merged[-1][0].rstrip() + " " + c.lstrip(), 0)
+            merged[-1] = merged[-1].rstrip() + " " + c.lstrip()
         else:
-            merged.append((c, 0))
+            merged.append(c)
 
     return merged
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+async def smart_chunks(
+    text: str,
+    max_chars: int = 900,
+    min_chunk_chars: int | None = None,
+    min_chunk_words: int | None = None,
+    expand: str = "",
+    baseline: dict[str, float] | None = None,
+    mood_presets: dict[str, dict] | None = None,
+) -> list[ProsodyChunk]:
+    """Split *text* into prosody-aware chunks for TTS synthesis.
+
+    Returns a list of :class:`ProsodyChunk` with resolved prosody ``opts``
+    and ``pause_before_ms`` for each chunk.
+    """
+    if not text or not text.strip():
+        return []
+
+    baseline = dict(baseline) if baseline else {}
+    mood_presets = mood_presets or {}
+
+    env_min_chars = int(os.getenv("TTS_MIN_CHUNK_CHARS", "35"))
+    env_min_words = int(os.getenv("TTS_MIN_CHUNK_WORDS", "5"))
+    min_chars = _int_or_default(min_chunk_chars, env_min_chars)
+    min_words = _int_or_default(min_chunk_words, env_min_words)
+
+    # 1. Parse prosody markers
+    segments = parse_prosody(text)
+    if not segments:
+        return []
+
+    has_moods = any(seg.mood for seg in segments)
+    if has_moods:
+        _LOG.info("prosody markers found: %s", [(seg.mood, seg.overrides, seg.pause_before_ms) for seg in segments if seg.mood or seg.overrides or seg.pause_before_ms])
+    elif mood_presets:
+        _LOG.debug("no prosody markers in text (%d chars)", len(text))
+
+    # 2. Normalize all segment texts in parallel
+    normalized_texts = await asyncio.gather(
+        *[normalize_text(seg.text) for seg in segments]
+    )
+    for seg, norm_text in zip(segments, normalized_texts):
+        seg.text = norm_text
+
+    # 3. Process each segment: expand abbreviations, resolve prosody, sub-chunk
+    result: list[ProsodyChunk] = []
+    current_state = dict(baseline)
+
+    for seg in segments:
+        # Expand abbreviations if requested
+        seg_text = seg.text
+        if expand:
+            seg_text = expand_abbreviations(seg_text, groups=expand)
+
+        prev_state = current_state
+        # Resolve prosody state for this segment (carries forward)
+        current_state = resolve_prosody(baseline, mood_presets, seg, current_state)
+        opts = {k: v for k, v in current_state.items() if v is not None}
+
+        if seg.mood and seg.mood != "default":
+            _LOG.info("mood [%s] → pitch=%.1f rate=%.2f pause_ms=%d | text=%s",
+                      seg.mood,
+                      opts.get("pitch_semitones", 0.0),
+                      opts.get("speaking_rate", 1.0),
+                      opts.get("sentence_pause_ms", 100),
+                      seg_text[:60])
+
+        # Sub-chunk the segment text
+        sub_chunks = _sub_chunk(seg_text, max_chars, min_chars, min_words)
+
+        for i, chunk_text in enumerate(sub_chunks):
+            if not chunk_text.strip():
+                continue
+            pause = seg.pause_before_ms if i == 0 else 0
+            result.append(ProsodyChunk(
+                text=chunk_text,
+                opts=dict(opts),
+                pause_before_ms=pause,
+            ))
+
+    return result
