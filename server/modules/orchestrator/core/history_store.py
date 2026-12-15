@@ -25,16 +25,21 @@ class HistoryStore:
         self._conn.commit()
         self._lock = threading.Lock()
 
-    def load(self, session_id: str) -> list[dict[str, Any]]:
+    def load(self, session_id: str, max_age_s: float | None = None) -> list[dict[str, Any]]:
+        """Return the stored messages, or [] when there are none or the row is older than max_age_s."""
         if not session_id:
             return []
         with self._lock:
             cur = self._conn.execute(
-                "SELECT payload FROM history WHERE session_id = ?",
+                "SELECT payload, updated_at FROM history WHERE session_id = ?",
                 (session_id,),
             )
             row = cur.fetchone()
         if not row:
+            return []
+        if max_age_s is not None and max_age_s > 0 and time.time() - float(row[1]) > max_age_s:
+            # In memory this session would have been evicted (ORCH_SESSION_TTL_S). A row that
+            # outlived a restart must not bring an old conversation back.
             return []
         try:
             payload = json.loads(row[0])
@@ -65,6 +70,16 @@ class HistoryStore:
         except RuntimeError:
             # No running event loop (e.g., called from tests or shutdown).
             _do()
+
+    def purge_older_than(self, max_age_s: float) -> int:
+        """Delete rows not updated for max_age_s seconds. Blocking: call at start or in an executor."""
+        if max_age_s <= 0:
+            return 0
+        cutoff = int(time.time() - max_age_s)
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM history WHERE updated_at < ?", (cutoff,))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
 
     def delete(self, session_id: str) -> None:
         if not session_id:

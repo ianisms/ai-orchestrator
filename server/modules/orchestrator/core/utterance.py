@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
@@ -206,6 +207,14 @@ def _tool_calls_from_content(content: str, allowed_tools: set[str]) -> list[dict
                 params = payload
 
     if not name:
+        # A no-argument call is sometimes written as the tool name and nothing else
+        # (seen on voice turns: "homeassistant__media_player_HassMediaNext"). The whole
+        # reply must equal one known tool name; anything longer is treated as speech.
+        name = _resolve_allowed_name(stripped) or None
+        if name:
+            _PARSE_LOG.debug("bare tool name parsed as a call: %s", name)
+
+    if not name:
         try:
             payload = json.loads(stripped)
         except Exception:
@@ -253,6 +262,15 @@ def _tool_calls_from_content(content: str, allowed_tools: set[str]) -> list[dict
         args = "{}"
 
     return [{"id": "", "type": "function", "function": {"name": name, "arguments": args}}]
+
+
+def _looks_like_tool_syntax(text: str) -> bool:
+    """True when a reply is an unparsed tool call rather than something to speak."""
+    stripped = (text or "").strip()
+    if stripped.startswith(("{", "[{", "<tool_call", "<function=")):
+        return True
+    lowered = stripped.lower()
+    return "<tool_call" in lowered or "</tool_call" in lowered or "<function=" in lowered
 
 
 def _truncate_text(value: str, max_chars: int) -> str:
@@ -1262,11 +1280,16 @@ class UtteranceRunner:
         messages = self._history.build_messages(text_for_llm)
         if audio_ref is not None:
             sid, aid = audio_ref
-            ref_msg = {"role": "system", "content": f"[AUDIO_REF session_id={sid} audio_id={aid}]"}
+            ref_text = f"[AUDIO_REF session_id={sid} audio_id={aid}]"
+            # The reference rides on this turn's user message: some chat templates (Qwen)
+            # reject a system message that is not the first message. build_messages() returns
+            # a fresh list, so stored history never contains it.
             if messages and messages[-1].get("role") == "user":
-                messages.insert(-1, ref_msg)
+                last = dict(messages[-1])
+                last["content"] = f"{ref_text}\n{last.get('content') or ''}"
+                messages[-1] = last
             else:
-                messages.append(ref_msg)
+                messages.append({"role": "user", "content": ref_text})
         self._log(
             "info",
             "LLM request start",
@@ -1400,6 +1423,7 @@ class UtteranceRunner:
         used_tool_names: set[str] = set()
         local_places_raw_output = ""
         had_any_tool_calls = False
+        direct_answer = ""
         parallelism = max(1, int(settings.ORCH_TOOL_PARALLELISM))
         tools_client = get_tools_client()
         sem = asyncio.Semaphore(parallelism)
@@ -1438,25 +1462,6 @@ class UtteranceRunner:
                 self._log("warning", "voice gate error", turn_id=turn_id, tool=tool_name, error=repr(exc))
                 return "voice gate error" if gate_cfg.mode == "enforce" else ""
 
-        _HA_RETRY_TOOLS = {"homeassistant__HassTurnOn", "homeassistant__HassTurnOff"}
-        _HA_LOCK_SUFFIX = " Lock"
-
-        _HA_NON_LOCK_CLASSES = {"light", "switch", "outlet"}
-
-        def _ha_should_retry_with_lock(tool_name: str, args: dict, result: str) -> bool:
-            if tool_name not in _HA_RETRY_TOOLS:
-                return False
-            device_name = str(args.get("name") or "")
-            if not device_name or device_name.endswith(_HA_LOCK_SUFFIX):
-                return False
-            dc = args.get("device_classes")
-            if isinstance(dc, list) and any(c in _HA_NON_LOCK_CLASSES for c in dc):
-                return False
-            if not result:
-                return False
-            lower = result.lower()
-            return "error" in lower or "no match" in lower or "not found" in lower or "failed" in lower
-
         async def _execute_tool_call(idx: int, call: dict[str, object]) -> tuple[int, dict[str, str], str, str]:
             tool_id = call.get("id") or ""
             fn = call.get("function") if isinstance(call.get("function"), dict) else {}
@@ -1488,16 +1493,6 @@ class UtteranceRunner:
                             tool=name,
                             chars=len(result or ""),
                         )
-                        if _ha_should_retry_with_lock(name, args, result):
-                            retry_args = dict(args)
-                            retry_args["name"] = str(args["name"]) + _HA_LOCK_SUFFIX
-                            self._log("info", "HA retry with Lock suffix", turn_id=turn_id, tool=name, name=retry_args["name"])
-                            # The retry targets a lock, so it gets its own gate decision.
-                            retry_blocked = await _gate(name, retry_args)
-                            if retry_blocked:
-                                result = f"Tool not run (voice gate): {retry_blocked}."
-                            else:
-                                result = await tools_client.call_tool(name, retry_args)
                     except Exception as exc:
                         result = f"Tool error: {exc!r}"
             observe_tool_call_seconds(time.monotonic() - start_call)
@@ -1529,7 +1524,9 @@ class UtteranceRunner:
                     if not had_any_tool_calls:
                         # LLM chose not to use any tools — return direct response
                         return content.strip() if isinstance(content, str) else "", []
-                    # LLM finished tool use; fall through to synthesis
+                    # LLM finished tool use. This reply was written with the tool results in
+                    # context, so it can be the spoken answer (see ORCH_TOOL_DIRECT_ANSWER).
+                    direct_answer = content.strip() if isinstance(content, str) else ""
                     break
 
                 had_any_tool_calls = True
@@ -1541,8 +1538,32 @@ class UtteranceRunner:
                 except Exception:
                     pass
 
-                messages.append({"role": "assistant", "content": content})
-                storable_tool_msgs.append({"role": "assistant", "content": content})
+                # Hand the calls back to the model as real tool calls with ids, not as the JSON
+                # text they were parsed from. With text-form tool turns in its context the model
+                # copies that form (54 to 57 of 72 replies came back as JSON text, some with an
+                # invented result, measured 2026-12-14); with structured turns it scored 69/72.
+                structured_calls: list[dict[str, object]] = []
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    call_name = fn.get("name") if isinstance(fn.get("name"), str) else ""
+                    if not call_name:
+                        continue
+                    if not call.get("id"):
+                        call["id"] = f"call_{uuid.uuid4().hex[:12]}"
+                    call_args = fn.get("arguments") if isinstance(fn.get("arguments"), str) else ""
+                    structured_calls.append({
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {"name": call_name, "arguments": call_args.strip() or "{}"},
+                    })
+                if structured_calls:
+                    assistant_msg: dict[str, object] = {"role": "assistant", "content": "", "tool_calls": structured_calls}
+                else:
+                    assistant_msg = {"role": "assistant", "content": content}
+                messages.append(assistant_msg)
+                storable_tool_msgs.append(dict(assistant_msg))
 
                 tasks = []
                 for idx, call in enumerate(tool_calls):
@@ -1581,32 +1602,43 @@ class UtteranceRunner:
             return "", storable_tool_msgs
 
         self._last_used_tools = set(used_tool_names)
+        local_places_used = any(name in _LOCAL_SEARCH_TOOL_NAMES for name in used_tool_names)
+
+        # Two-call tool turn: the reply the model wrote after seeing the tool results is the
+        # answer. The separate synthesis call below stays as the fallback for local place
+        # results (which need the street/town format check), for an empty or tool-syntax
+        # reply, and for turns that used up every tool round.
+        if (
+            direct_answer
+            and bool(settings.ORCH_TOOL_DIRECT_ANSWER)
+            and not local_places_used
+            and not _looks_like_tool_syntax(direct_answer)
+        ):
+            self._log("info", "post-tool direct answer", turn_id=turn_id, chars=len(direct_answer))
+            return direct_answer, storable_tool_msgs
+
         tool_output_text = "\n".join(tool_outputs).strip()
         if max_tool_summary_chars > 0:
             tool_output_text = _truncate_text(tool_output_text, max_tool_summary_chars)
         if tool_output_text:
-            local_places_used = any(name in _LOCAL_SEARCH_TOOL_NAMES for name in used_tool_names)
             self._log("debug", "tool output collected", turn_id=turn_id, chars=len(tool_output_text))
-            messages.append({
-                "role": "system",
-                "content": (
-                    "For this response only, ignore all style and persona guidance. "
-                    "Use the tool output as the only source of truth. "
-                    "Answer plainly and include the tool facts."
-                ),
-            })
+            # These instructions ride in the user message: some chat templates (Qwen) reject
+            # a system message that is not the first message.
+            instructions = (
+                "For this response only, ignore all style and persona guidance. "
+                "Use the tool output as the only source of truth. "
+                "Answer plainly and include the tool facts."
+            )
             if local_places_used:
-                messages.append({
-                    "role": "system",
-                    "content": (
-                        "For local place results, include each recommended place in this format: "
-                        "'<place name> on <street name> in <city name>'. "
-                        "Do not omit street name or city."
-                    ),
-                })
+                instructions += (
+                    "\nFor local place results, include each recommended place in this format: "
+                    "'<place name> on <street name> in <city name>'. "
+                    "Do not omit street name or city."
+                )
             messages.append({
                 "role": "user",
                 "content": (
+                    f"{instructions}\n\n"
                     "Normalized tool output:\n"
                     f"{tool_output_text}\n\n"
                     "Answer the user using this."

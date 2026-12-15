@@ -161,6 +161,13 @@ def _estimate_message_tokens(msg: dict[str, Any]) -> int:
     content = msg.get("content", "")
     if not isinstance(content, str):
         content = str(content)
+    calls = msg.get("tool_calls")
+    if calls:
+        # An assistant tool-call message has empty content; its size is in tool_calls.
+        try:
+            content += json.dumps(calls, ensure_ascii=True)
+        except Exception:
+            pass
     return max(1, (len(content) + 3) // 4) + 4
 
 
@@ -244,12 +251,6 @@ def _should_send_max_tokens(model: Optional[str]) -> bool:
     if max_tokens <= 0:
         return False
     return True
-
-
-def _use_json_response_format(*, tools: Optional[list[dict[str, Any]]] = None) -> bool:
-    if not bool(getattr(settings, "LLM_RESPONSE_FORMAT_JSON", False)):
-        return False
-    return bool(tools)
 
 
 def _is_model_not_found(body: bytes) -> bool:
@@ -365,8 +366,6 @@ async def stream_chat_completions(
     }
     if _should_send_max_tokens(model):
         payload["max_tokens"] = int(settings.LLM_MAX_TOKENS)
-    if _use_json_response_format(tools=tools):
-        payload["response_format"] = {"type": "json_object"}
     if tools:
         if logger:
             tool_names = []
@@ -397,7 +396,6 @@ async def stream_chat_completions(
         payload_no_tools = dict(payload)
         payload_no_tools.pop("tools", None)
         payload_no_tools.pop("tool_choice", None)
-        payload_no_tools.pop("response_format", None)
 
     async def _stream_lines(payload_obj: dict[str, Any]) -> AsyncIterator[str]:
         attempted_model_refresh = False
@@ -422,15 +420,6 @@ async def stream_chat_completions(
                             payload_obj = dict(payload_obj)
                             payload_obj.pop("max_tokens", None)
                             _REQ_LOG.warning("LLM stream retrying without max_tokens")
-                            attempted_model_refresh = False
-                            continue
-                        except Exception:
-                            pass
-                    if "response_format" in payload_obj:
-                        try:
-                            payload_obj = dict(payload_obj)
-                            payload_obj.pop("response_format", None)
-                            _REQ_LOG.warning("LLM stream retrying without response_format")
                             attempted_model_refresh = False
                             continue
                         except Exception:
@@ -686,8 +675,6 @@ async def chat_completion(
     }
     if _should_send_max_tokens(model):
         payload["max_tokens"] = int(settings.LLM_MAX_TOKENS)
-    if _use_json_response_format(tools=tools):
-        payload["response_format"] = {"type": "json_object"}
     if tools:
         payload["tools"] = tools
     if tool_choice:
@@ -709,11 +696,6 @@ async def chat_completion(
             payload = dict(payload)
             payload.pop("max_tokens", None)
             _REQ_LOG.warning("LLM completion retrying without max_tokens")
-            continue
-        if "response_format" in payload:
-            payload = dict(payload)
-            payload.pop("response_format", None)
-            _REQ_LOG.warning("LLM completion retrying without response_format")
             continue
         if _is_context_overflow(body) and not attempted_strip_system:
             stripped = _strip_system_messages(payload.get("messages") or [])
@@ -755,7 +737,6 @@ async def chat_completion(
             payload_no_tools = dict(payload)
             payload_no_tools.pop("tools", None)
             payload_no_tools.pop("tool_choice", None)
-            payload_no_tools.pop("response_format", None)
             _log_json("LLM request (retry no tools)", payload_no_tools)
             r = await client.post(url, json=payload_no_tools, headers=headers, timeout=30.0)
             if r.status_code >= 400:
@@ -807,8 +788,6 @@ async def chat_completion_raw(
     }
     if _should_send_max_tokens(model):
         payload["max_tokens"] = int(settings.LLM_MAX_TOKENS)
-    if _use_json_response_format(tools=tools):
-        payload["response_format"] = {"type": "json_object"}
     if tools:
         payload["tools"] = tools
     if tool_choice:
@@ -830,11 +809,6 @@ async def chat_completion_raw(
             payload = dict(payload)
             payload.pop("max_tokens", None)
             _REQ_LOG.warning("LLM request retrying without max_tokens")
-            continue
-        if "response_format" in payload:
-            payload = dict(payload)
-            payload.pop("response_format", None)
-            _REQ_LOG.warning("LLM request retrying without response_format")
             continue
         if _is_context_overflow(body) and not attempted_strip_system:
             stripped = _strip_system_messages(payload.get("messages") or [])
@@ -875,7 +849,6 @@ async def chat_completion_raw(
             payload_no_tools = dict(payload)
             payload_no_tools.pop("tools", None)
             payload_no_tools.pop("tool_choice", None)
-            payload_no_tools.pop("response_format", None)
             _log_json("LLM request (retry no tools)", payload_no_tools)
             r = await client.post(url, json=payload_no_tools, headers=headers, timeout=30.0)
             if r.status_code >= 400:

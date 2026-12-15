@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from typing import Any
 
 
@@ -84,10 +86,23 @@ class ChatHistory:
         token_est = (len(text) + 3) // 4
         return max(1, token_est) + 4
 
+    def _message_tokens(self, msg: dict[str, Any]) -> int:
+        # An assistant tool-call message has empty content; its size is in tool_calls.
+        text = msg.get("content", "")
+        if not isinstance(text, str):
+            text = ""
+        calls = msg.get("tool_calls")
+        if calls:
+            try:
+                text += json.dumps(calls, ensure_ascii=True)
+            except Exception:
+                pass
+        return self._estimate_message_tokens(text)
+
     def _total_tokens(self, messages: list[dict[str, Any]]) -> int:
         total = 0
         for msg in messages:
-            total += self._estimate_message_tokens(msg.get("content", ""))
+            total += self._message_tokens(msg)
         return total
 
     def _trim_messages(self, messages: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
@@ -98,7 +113,7 @@ class ChatHistory:
         kept_rev: list[dict[str, str]] = []
         total = 0
         for msg in reversed(messages):
-            t = self._estimate_message_tokens(msg.get("content", ""))
+            t = self._message_tokens(msg)
             if total + t > budget:
                 break
             kept_rev.append(msg)
@@ -111,4 +126,27 @@ class ChatHistory:
         while kept and kept[0].get("role") != "user":
             kept = kept[1:]
 
-        return kept
+        if kept:
+            return kept
+        return self._newest_turn_without_tools(messages, budget)
+
+    def _newest_turn_without_tools(self, messages: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+        """Fallback when the newest turn alone is over budget (large or repeated tool results).
+
+        Keeps the user's text and the final answer of that turn and leaves out the tool
+        exchange in between, so a follow-up ("lock it", "and tomorrow?") still has context.
+        """
+        last_user = -1
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].get("role") == "user":
+                last_user = idx
+                break
+        if last_user < 0:
+            return []
+        slim = [messages[last_user]]
+        tail = messages[last_user + 1:]
+        if tail and tail[-1].get("role") == "assistant" and not tail[-1].get("tool_calls"):
+            slim.append(tail[-1])
+        if self._total_tokens(slim) > budget:
+            return []
+        return slim

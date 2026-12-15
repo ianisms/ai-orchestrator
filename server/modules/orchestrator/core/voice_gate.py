@@ -51,7 +51,16 @@ MODES = {"off", "monitor", "enforce"}
 # In this deployment HassTurnOff on a lock unlocks it; HassTurnOn on a garage opens it.
 _HA_HIGH_RISK_NAME = re.compile(r"\b(lock|garage|alarm|door)\b", re.IGNORECASE)
 _HA_HIGH_RISK_CLASSES = {"lock", "door", "garage", "alarm"}
-_HA_SWITCH_TOOLS = {"homeassistant__HassTurnOn", "homeassistant__HassTurnOff"}
+# Home Assistant 2026.9 put the domain in front of each tool name; the old names stay
+# listed so a gate config written for either naming still classifies correctly.
+_HA_SWITCH_TOOLS = {
+    "homeassistant__intent_HassTurnOn",
+    "homeassistant__intent_HassTurnOff",
+    "homeassistant__HassTurnOn",
+    "homeassistant__HassTurnOff",
+}
+# Arguments that say what kind of device a call targets (old schema, then new schema).
+_HA_KIND_ARGS = ("device_classes", "device_class", "domain")
 
 
 @dataclass(frozen=True)
@@ -150,9 +159,12 @@ def classify(tool: str, args: Optional[dict], cfg: GateConfig) -> str:
         if action and action in cfg.read_actions[tool]:
             return READ
     if tool in _HA_SWITCH_TOOLS and isinstance(args, dict):
-        classes = args.get("device_classes")
-        if isinstance(classes, list) and any(str(c).lower() in _HA_HIGH_RISK_CLASSES for c in classes):
-            return HIGH
+        for key in _HA_KIND_ARGS:
+            classes = args.get(key)
+            if isinstance(classes, str):
+                classes = [classes]
+            if isinstance(classes, list) and any(str(c).lower() in _HA_HIGH_RISK_CLASSES for c in classes):
+                return HIGH
         for key in ("name", "area"):
             if _HA_HIGH_RISK_NAME.search(str(args.get(key) or "")):
                 return HIGH
