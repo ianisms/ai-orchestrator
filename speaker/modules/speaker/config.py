@@ -31,6 +31,13 @@ class AppConfig:
     playback_device: str = ""
     playback_channels: int = 1
     wake_preroll_ms: int = 400
+    # Fast wake start: stream from the moment the detector fires instead of
+    # waiting for the chime + capture_skip_playback_ms. Off = legacy behaviour.
+    wake_fast_start: bool = False
+    wake_fast_start_offset_ms: int = 0     # >0 skips audio after the detection, <0 reaches back into the ring
+    wake_fast_ring_ms: int = 2000          # microphone history kept for the fast start
+    wake_fast_chime: str = "drop"          # drop | keep: what to do with frames recorded while the chime sounds
+    wake_fast_chime_guard_ms: int = 250    # extra time after the chime that still counts as chime
 
     # Wakeword
     wake_model_path: str = "hey_jarvis"
@@ -41,6 +48,10 @@ class AppConfig:
     wake_chime_freq_hz: float = 880.0
     wake_chime_ms: int = 140
     wake_chime_enable: bool = True
+    # Let the wake word interrupt playback. Leave off until the XVF3800 echo
+    # reference is confirmed to work on the device.
+    wake_during_playback: bool = False
+    wake_playback_threshold: float = 0.8   # stricter detector threshold while the loudspeaker is active
 
     # VAD / capture
     vad_rms_threshold: float = 120.0
@@ -83,8 +94,11 @@ class AppConfig:
     settle_max_ms: int = 2000
     stop_capture_on_first_tts_audio: bool = True
     stop_on_thinking: bool = True
-    grpc_keepalive_time_ms: int = 5000
-    grpc_keepalive_timeout_ms: int = 3000
+    # The orchestrator sets no keepalive options, so gRPC's server defaults apply:
+    # a ping more often than every 300000 ms is answered with GOAWAY too_many_pings.
+    grpc_keepalive_time_ms: int = 310000
+    grpc_keepalive_timeout_ms: int = 10000
+    grpc_keepalive_permit_without_calls: bool = False
     grpc_connect_max_attempts: int = 8
     grpc_connect_ready_timeout_ms: int = 4000
     playback_backpressure_high_watermark: int = 384

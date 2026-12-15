@@ -40,8 +40,8 @@ RUN python -m pip install --upgrade pip setuptools wheel \
 COPY docker/healthcheck.py /opt/app/healthcheck.py
 # ---- Healthcheck ----
 # Requires:
-#   - wake_loop_alive_ts updated within 5s
-#   - grpc_connected == true
+#   - /tmp/speaker_health.json "ts" refreshed by the client's health monitor
+#     (every health_check_interval_s, 10 s by default); see docker/healthcheck.py
 #
 HEALTHCHECK --interval=5s --timeout=2s --start-period=20s --retries=3 \
   CMD python /opt/app/healthcheck.py

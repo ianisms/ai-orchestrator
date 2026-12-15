@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import numpy as np
 from openwakeword.model import Model
 
+from modules.speaker.wake_playback import wake_threshold
+
 
 @dataclass
 class WakewordConfig:
@@ -19,6 +21,7 @@ class WakewordConfig:
     sample_rate_hz: int = 16000
     infer_chunk_ms: int = 80
     channels: int = 1
+    playback_threshold: float = 0.0  # >0: threshold used while the loudspeaker is active
 
 
 class WakewordLoop:
@@ -41,6 +44,7 @@ class WakewordLoop:
         self._model_key = None
         self._last_wake_ts = 0.0
         self._score_count = 0
+        self.playing = None  # optional callable -> bool, set by WakeListener (wake_during_playback)
         self.log = logging.getLogger("speaker.ww")
 
         # Bytes needed for one inference chunk (all channels)
@@ -92,10 +96,12 @@ class WakewordLoop:
                     self.log.debug("wakeword score=%.3f", score)
                     await self._emit({"type": "ww_score", "score": score, "ts": now})
 
-                if score >= self.cfg.threshold and (now - self._last_wake_ts) >= refractory_s:
+                playing = bool(self.playing()) if self.playing is not None else False
+                threshold = wake_threshold(self.cfg.threshold, self.cfg.playback_threshold, playing)
+                if score >= threshold and (now - self._last_wake_ts) >= refractory_s:
                     self._last_wake_ts = now
-                    self.log.info("wakeword fired score=%.3f", score)
-                    await self._emit({"type": "wake", "score": score, "ts": now})
+                    self.log.info("wakeword fired score=%.3f%s", score, " during_playback=1" if playing else "")
+                    await self._emit({"type": "wake", "score": score, "ts": now, "during_playback": playing})
 
     async def _emit(self, evt: dict):
         try:
