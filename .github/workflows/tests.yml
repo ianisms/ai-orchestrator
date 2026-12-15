@@ -48,7 +48,10 @@ jobs:
 
       - name: Voice gate, enrollment and script tests
         working-directory: server
-        run: python -m pytest -q test/test_voice_gate.py test/test_voice_scripts.py test/test_voice_enrollment.py
+        # One gate test loads config/settings.py to check the default tool risk table.
+        run: |
+          pip install -q pyyaml pydantic
+          python -m pytest -q test/test_voice_gate.py test/test_voice_scripts.py test/test_voice_enrollment.py
 
       # Device identity runs with the in-memory FakeSigner; no YubiKey in CI.
       - name: Device identity tests
