@@ -16,11 +16,11 @@ There is one GPU, with no MIG or partitioning. The LLM, STT, and TTS containers 
 | Service | Port | Runtime | Notes |
 |---|---|---|---|
 | `orchestrator` | 7000 gRPC, 9110 metrics, 9111 status | Python `asyncio`, `grpc.aio` | One bidirectional `Converse` stream per client. Session management, barge-in, history, tool loop. |
-| `llm` | 8000 | vLLM, OpenAI-compatible API | Local Qwen3 checkpoint, 32k context, `qwen3_xml` tool-call parser, `qwen3` reasoning parser, prefix caching and chunked prefill. |
+| `llm` | 8000 | vLLM, OpenAI-compatible API | vLLM 0.35.0 with Qwen3.6-35B-A3B-FP8, thinking off, 32k context, `qwen3_coder` tool-call parser, prefix caching and chunked prefill. The health check sends a warm-up prompt, so healthy means ready and warm. |
 | `stt` | 50051 gRPC | NVIDIA NIM, Parakeet CTC 0.6B en-US | Streaming, VAD enabled, batch size 1. 16 kHz mono PCM in, unpunctuated text out. |
 | `tts` | 9001 HTTP | FastAPI + NeMo FastPitch and HiFi-GAN | Custom single-speaker voice (model not included). Streams PCM16LE at 22.05 kHz. |
 | `tools` | 9102 HTTP/2 | FastMCP, Hypercorn | 20 local tools plus an MCP proxy to upstream servers (Home Assistant). Hot reload. |
-| `prometheus`, `grafana`, `loki`, `promtail`, `cadvisor`, `node-exporter`, `dcgm-exporter` | 9090, 3000, 3100, ... | | Metrics, dashboards, logs, host and GPU telemetry. |
+| `prometheus`, `grafana`, `loki`, `alloy`, `cadvisor`, `node-exporter`, `dcgm-exporter` | 9090, 3000, 3100, ... | | Metrics, dashboards, logs, host and GPU telemetry. |
 
 `docker/docker-compose.yaml` brings all of it up. The orchestrator waits on `llm`, `stt`, `tts`, and `tools` being healthy, then runs its own readiness poll that names any check still failing.
 
@@ -28,7 +28,7 @@ There is one GPU, with no MIG or partitioning. The LLM, STT, and TTS containers 
 
 ```
 config/            config.yaml (orchestrator settings), prompt.md (system prompt)
-docker/            compose file, Prometheus/Loki/Promtail config, Grafana provisioning
+docker/            compose file, Prometheus/Loki/Alloy config, LLM health check, Grafana provisioning
 modules/
   aiserver/        gRPC server, session lifecycle, eviction, readiness, metrics endpoints
   orchestrator/    proto, settings, core/ (turn runner, history, audio tap, metrics), tools/ (MCP client)
@@ -37,8 +37,8 @@ modules/
   tools/           tool registry (hidden tools, change detection)
   common/          logging, audio helpers
 tools_server/      FastMCP app, loader with hot reload, MCP proxy, tools/<name>/{tool.py,config.yaml}
-tts/               TTS service: FastAPI app, chunking, normalization, engine, Dockerfile
-test/              unit tests and a text-mode chat client
+tts/               TTS service: FastAPI app, chunking, prosody markers, normalization, engine, Dockerfile, tests/
+test/              unit tests, a text-mode chat client, toolcall_regress/ (tool-calling regression suite)
 scripts/           manual harnesses and container maintenance
 ```
 
@@ -104,7 +104,7 @@ New voices are enrolled in an admin-run session with `scripts/enroll_voice.py` (
 
 ## Tests
 
-`test/` mostly uses `unittest`. Coverage is on the pure parts: TTS abbreviation expansion, place-details formatting, settings coercion, and selected orchestrator behaviors. The voice gate, enrollment and device identity tests use pytest and run in CI on every pull request. The other suites read deployment paths and run on the host. The streaming handler, tool loop, and MCP proxy are exercised by the manual harnesses in `scripts/` and by the readiness endpoints.
+`test/` mostly uses `unittest`. Coverage is on the pure parts: TTS abbreviation expansion, place-details formatting, settings coercion, and selected orchestrator behaviors. The voice gate, enrollment and device identity tests use pytest and run in CI on every pull request. The other suites read deployment paths and run on the host. The tool loop, history trimming and restore, settings reload, and MCP proxy reconnect have unit tests; the streaming handler is exercised by the manual harnesses in `scripts/` and by the readiness endpoints. `tts/tests/` covers the prosody markers and chunking. `test/toolcall_regress/` is a regression suite for the model's tool calls; it needs a running LLM and has its own README.
 
 ## Constraints this was built under
 
