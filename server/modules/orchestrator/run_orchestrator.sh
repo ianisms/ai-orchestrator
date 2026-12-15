@@ -43,19 +43,19 @@ fi
 
 gen_stt_protos_once
 
-hot_reload="$(
+code_reload="$(
   PYTHONPATH="/ai/server/modules:/ai/server/modules/orchestrator:${PYTHONPATH:-}" \
     python - <<'PY'
 from config.settings import settings
-print("1" if bool(settings.ORCH_HOT_RELOAD) else "0")
+print("1" if bool(settings.ORCH_CODE_RELOAD) else "0")
 PY
 )"
 
-if [ "$hot_reload" != "1" ]; then
+if [ "$code_reload" != "1" ]; then
   run_server
 fi
 
-# Hot reload on any change under /ai/server/modules (ignore log + cache churn)
+# Code reload (ORCH_CODE_RELOAD) on any change under /ai/server/modules (ignore log + cache churn)
 IGNORE_PATHS="/ai/server/modules/orchestrator/logs,/ai/server/state,__pycache__"
 exec watchfiles --ignore-paths "$IGNORE_PATHS" \
   "sh -lc '/ai/server/modules/orchestrator/run_orchestrator.sh --once'" /ai/server/modules

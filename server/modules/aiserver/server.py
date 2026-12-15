@@ -276,7 +276,7 @@ def _evict_sessions(logger) -> None:
             try:
                 _HISTORY_STORE.delete(sid)
             except Exception as exc:
-                log.warning("history delete failed for session %s: %r", sid, exc)
+                logger.warning("history delete failed for session %s: %r", sid, exc)
     if ttl_evict:
         inc_session_evictions("ttl", len(ttl_evict))
         inc_sessions_destroyed("ttl", len(ttl_evict))
@@ -747,7 +747,7 @@ class OrchestratorService(pbg.OrchestratorServicer):
                                     try:
                                         loaded = await asyncio.wait_for(
                                             asyncio.get_running_loop().run_in_executor(
-                                                None, _HISTORY_STORE.load, session_id
+                                                None, _HISTORY_STORE.load, session_id, float(settings.ORCH_SESSION_TTL_S)
                                             ),
                                             timeout=5.0,
                                         )
@@ -1081,7 +1081,6 @@ async def main():
     log.info("config TOOLS_MCP_URL=%s", settings.TOOLS_MCP_URL)
     log.info("config LLM_PROMPT_PATH=%s", settings.LLM_PROMPT_PATH)
     log.info("config DEFAULT_SAMPLE_RATE_HZ=%s", settings.DEFAULT_SAMPLE_RATE_HZ)
-    log.info("config ENERGY_BARGE_IN=%s", settings.ENERGY_BARGE_IN)
     log.info("config ORCH_BARGE_IN_MIN_BYTES=%s", settings.ORCH_BARGE_IN_MIN_BYTES)
     log.info("config STT_EOS_IDLE_MS=%s", settings.STT_EOS_IDLE_MS)
     log.info("config BATCH_MAX_CHARS=%s", settings.BATCH_MAX_CHARS)
@@ -1167,6 +1166,13 @@ async def main():
         global _HISTORY_STORE
         _HISTORY_STORE = HistoryStore(history_db, logger=log)
         log.info("history persistence enabled db=%s", history_db)
+        try:
+            # Sessions are evicted in memory after ORCH_SESSION_TTL_S, but the eviction list does
+            # not survive a restart, so rows from earlier runs would stay forever.
+            purged = _HISTORY_STORE.purge_older_than(float(settings.ORCH_SESSION_TTL_S))
+            log.info("history rows older than ORCH_SESSION_TTL_S removed count=%d", purged)
+        except Exception as exc:
+            log.warning("history purge failed: %r", exc)
     elif settings.ENABLE_STORED_HISTORY:
         log.info("history persistence requested but ORCH_HISTORY_DB missing; history disabled")
     else:
@@ -1178,6 +1184,7 @@ async def main():
         "context_cache",
         "fallback_response_bank",
         str(settings.VOICE_GATE_IDENTIFY_TOOL),  # orchestrator-only; the model must not call it
+        str(settings.VOICE_ENROLLMENT_SAMPLE_TOOL),  # orchestrator-only (enrollment turns)
     })
     tools_client = MCPToolClient(settings.TOOLS_MCP_URL, logger=log)
     tools_client.start()

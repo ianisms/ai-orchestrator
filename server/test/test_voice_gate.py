@@ -258,3 +258,27 @@ def test_audit_fields_carry_device_and_threshold():
     f = audit_fields(d)
     assert f["gate_device"] == "kitchen" and f["gate_device_jkt"] == "jkt-kitchen"
     assert f["gate_threshold"] == 0.9 and f["gate_threshold_source"] == "profile" and f["gate_origin"] == "device"
+
+
+# Home Assistant 2026.9 tool names (local addition on top of the public gate tests).
+@pytest.mark.parametrize("args", [{"domain": ["lock"]}, {"domain": "lock"}, {"area": "hallway", "device_class": ["garage"]}, {"name": "Front Door Lock"}])
+def test_new_ha_tool_names_classify_locks_as_high(args):
+    assert classify("homeassistant__intent_HassTurnOff", args, cfg()) == HIGH
+
+
+def test_new_ha_tool_names_keep_lights_as_write():
+    risk = dict(cfg().tool_risk); risk["homeassistant__intent_HassTurnOn"] = WRITE
+    from dataclasses import replace
+    assert classify("homeassistant__intent_HassTurnOn", {"name": "Hallway Lights", "domain": ["light"]}, replace(cfg(), tool_risk=risk)) == WRITE
+
+
+def test_default_tool_risk_uses_live_ha_names():
+    import importlib.util
+    path = os.path.join(os.path.dirname(__file__), "..", "modules", "orchestrator", "config", "settings.py")
+    spec = importlib.util.spec_from_file_location("orch_settings_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    risk = mod.Settings().VOICE_GATE_TOOL_RISK
+    assert risk["homeassistant__homeassistant_GetLiveContext"] == READ
+    assert risk["homeassistant__intent_HassTurnOn"] == WRITE
+    assert risk["homeassistant__intent_HassTurnOff"] == WRITE

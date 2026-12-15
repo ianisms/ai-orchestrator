@@ -34,6 +34,8 @@ class OrchestratorSession:
         self._session_id = ""
         self._client_key = ""
         self._peer_host = ""
+        self._device: tuple[str, str, float] | None = None
+        self._enrollment = None
         self._history = history or ChatHistory(settings.LLM_HISTORY_TOKENS)
 
     def set_session_id(self, session_id: str) -> None:
@@ -45,6 +47,14 @@ class OrchestratorSession:
     def set_peer_host(self, peer_host: str) -> None:
         """Network address of the connected client, from the gRPC peer (not client metadata)."""
         self._peer_host = peer_host or ""
+
+    def set_device(self, device_id: str, device_jkt: str, expires_at: float) -> None:
+        """The verified device on this stream; handed to every utterance runner."""
+        self._device = (str(device_id or ""), str(device_jkt or ""), float(expires_at or 0.0))
+
+    def set_enrollment(self, service) -> None:
+        """The voice enrollment service (or None); handed to every utterance runner."""
+        self._enrollment = service
 
     def reset_context(self) -> None:
         self._history.reset()
@@ -88,6 +98,9 @@ class OrchestratorSession:
                 history=self._history,
                 peer_host=self._peer_host,
             )
+            if self._device is not None:
+                runner.set_device(*self._device)
+            runner.set_enrollment(self._enrollment)
             await runner.run(
                 client_in_q,
                 send,
