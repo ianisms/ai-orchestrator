@@ -4,6 +4,9 @@ httpx==0.27.2
 PyYAML==6.0.2
 prometheus_client==0.20.0
 watchfiles==0.24.0
-torch
-torchaudio
-nemo_toolkit[asr]
+# Speaker identification (get_person_id, speaker_identity). CPU builds of torch: the tools
+# container has no GPU access, and the CUDA builds add several GB to the image.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+torchaudio==2.11.1+cpu
+nemo_toolkit[asr]==3.0.0

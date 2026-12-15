@@ -14,12 +14,12 @@ from typing import Any, Awaitable, Callable
 import httpx
 import mcp
 import yaml
+from httpx_sse import aconnect_sse  # mcp 1.30.0 no longer re-exports this from mcp.client.streamable_http
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import (
     DEFAULT_RECONNECTION_DELAY_MS,
     MAX_RECONNECTION_ATTEMPTS,
     StreamableHTTPTransport,
-    aconnect_sse,
 )
 from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.message import SessionMessage
@@ -32,6 +32,10 @@ from mcp.types import (
     ListToolsResult,
 )
 from mcp.types import TextContent as MCPTextContent
+
+# Upper bound for one tool-list-changed notification round. The callback writes to every
+# downstream session; a stuck one must not hold up the reconnect loop.
+NOTIFY_TIMEOUT_S = 5.0
 
 
 class MethodStreamableHTTPTransport(StreamableHTTPTransport):
@@ -347,6 +351,15 @@ class RemoteMCPServer:
             return
         self._running = True
         self._task = asyncio.create_task(self._run(), name=f"mcp_remote_{self._config.name}")
+        self._task.add_done_callback(self._on_task_done)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        # The reconnect loop must only end through stop(). Anything else used to be silent.
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self._logger.error("remote server loop for %s died: %r", self._config.name, exc)
 
     async def stop(self) -> None:
         self._running = False
@@ -364,7 +377,12 @@ class RemoteMCPServer:
                 raise
             except Exception as exc:
                 self._logger.warning("remote server loop error: %r", exc)
-            await self._clear_proxies()
+            try:
+                await self._clear_proxies()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._logger.warning("failed to clear proxy tools for %s: %r", self._config.name, exc)
             await asyncio.sleep(self._retry_seconds)
 
     async def _connect_once(self) -> None:
@@ -676,8 +694,19 @@ class RemoteMCPServer:
                 )
                 changed = True
 
-            if changed and self._notify_changed is not None:
-                await self._notify_changed()
+            if changed:
+                await self._notify()
+
+    async def _notify(self) -> None:
+        """Tell downstream sessions the tool list changed. Never raises, never blocks for long."""
+        if self._notify_changed is None:
+            return
+        try:
+            await asyncio.wait_for(self._notify_changed(), timeout=NOTIFY_TIMEOUT_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._logger.warning("tool change notify failed for %s: %r", self._config.name, exc)
 
     async def _unregister_proxy(self, name: str) -> bool:
         proxy = self._proxies.pop(name, None)
@@ -699,8 +728,8 @@ class RemoteMCPServer:
             for name in list(self._proxies.keys()):
                 if await self._unregister_proxy(name):
                     removed_any = True
-            if removed_any and self._notify_changed is not None:
-                await self._notify_changed()
+            if removed_any:
+                await self._notify()
 
 
 class MCPProxyManager:

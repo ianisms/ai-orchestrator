@@ -21,7 +21,8 @@ tool:
       name: "threshold"
       description: |
         Optional cosine similarity threshold for identify/verify. Default 0.78.
-model_name: "medium"
+# Must be the model get_person_id and identify_speaker use: both tools share the profile file.
+model_name: "large"
 device: "auto"
 default_threshold: 0.78
 max_enrollment_samples: 8
