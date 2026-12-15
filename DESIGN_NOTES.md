@@ -26,7 +26,7 @@ Decisions visible in the code, with where to find them. Written for someone revi
 
 **Tool-call loop.** `_collect_llm_with_tools` in `utterance.py` does the following.
 
-1. It parses three output shapes: Qwen `<tool_call>` XML blocks, bare JSON, and `[name]{args}`. Names resolve case-insensitively against the registry. Unknown names are dropped.
+1. It parses four output shapes: Qwen `<tool_call>` XML blocks, bare JSON, `[name]{args}`, and a reply that is exactly one tool name (a call with no arguments). Names resolve case-insensitively against the registry. Unknown names are dropped.
 2. It validates arguments against the JSON Schema before any dispatch: `required`, types including unions, `enum`, `additionalProperties: false`, array items. Failures go back to the model as text.
 3. It allows at most three tool rounds per turn.
 4. Calls within a round run under `asyncio.gather` with a semaphore, then are re-sorted to their original order so the message log is deterministic.
@@ -112,7 +112,6 @@ There are eleven services. `llm`, `stt`, `tts`, and `dcgm-exporter` share the GP
 Left in place for publication.
 
 - `modules/common/utils/batching.py` (`TextBatcher`) is exported and its config is plumbed through, but nothing instantiates it. TTS owns chunking now.
-- `ENERGY_BARGE_IN` is defined and logged but unused; server-side barge-in is byte-count based.
 - `ORCH_TOOL_PARALLELISM` defaults to 1 in `settings.py` and 8 in `config.yaml`.
 - The speaker container healthcheck (`docker/healthcheck.py`) expects fields the health monitor does not currently write.
 - `server/test/test_orchestrator_improvements.py` puts `modules/orchestrator` first on `sys.path`, so `tools` resolves to the orchestrator's MCP client package instead of `modules/tools`, and all four tests skip with an import error.
