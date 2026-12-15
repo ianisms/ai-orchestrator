@@ -103,13 +103,22 @@ async def main() -> None:
             jsonrpc="2.0",
             **notice.model_dump(by_alias=True, mode="json", exclude_none=True),
         )
+        notified = 0
         for transport in transports:
+            # A session the client closed with DELETE stays in the session manager with closed
+            # streams. One dead session must not stop the others from being told.
+            if getattr(transport, "is_terminated", False):
+                continue
             write_stream = getattr(transport, "_write_stream", None)
             if write_stream is None:
                 continue
             message = SessionMessage(message=JSONRPCMessage(jsonrpc_notice))
-            await write_stream.send(message)
-        log.info("tool list changed notified sessions=%d", len(transports))
+            try:
+                await asyncio.wait_for(write_stream.send(message), timeout=2.0)
+                notified += 1
+            except Exception as exc:
+                log.warning("tool list changed notify failed for one session: %r", exc)
+        log.info("tool list changed notified sessions=%d of %d", notified, len(transports))
 
     app = server.streamable_http_app()
 

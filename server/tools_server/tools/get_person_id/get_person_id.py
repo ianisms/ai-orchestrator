@@ -35,7 +35,6 @@ Container paths
   cache:   /app/state/person_sessions.sqlite3
 """
 
-from __future__ import annotations
 
 import concurrent.futures
 import json
@@ -43,6 +42,7 @@ import logging
 import math
 import re
 import sqlite3
+import threading
 import time
 import wave
 from pathlib import Path
@@ -87,6 +87,8 @@ def _save_pending(path: Path, items: list[dict[str, Any]]) -> None:
 _DEFAULT_TTL_S = 3600
 
 _MODEL_CACHE: dict[str, object] = {}
+# One load at a time: the warm-up thread and the first tool call can ask for the model together.
+_MODEL_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------------ #
@@ -204,18 +206,33 @@ def _get_nemo_model(config: dict[str, Any]):
     if isinstance(cached, tuple) and len(cached) == 2:
         return cached
 
-    import torch
-    from nemo.collections.asr.models import EncDecSpeakerLabelModel
+    with _MODEL_LOCK:
+        cached = _MODEL_CACHE.get(cache_key)
+        if isinstance(cached, tuple) and len(cached) == 2:
+            return cached
 
-    target = "cuda" if (device in {"auto", ""} and torch.cuda.is_available()) else (
-        device if device not in {"auto", ""} else "cpu"
-    )
-    model = EncDecSpeakerLabelModel.from_pretrained(model_name=model_name)
-    model = model.to(target)
-    model.eval()
-    result = (model, torch)
-    _MODEL_CACHE[cache_key] = result
-    return result
+        import torch
+        from nemo.collections.asr.models import EncDecSpeakerLabelModel
+
+        target = "cuda" if (device in {"auto", ""} and torch.cuda.is_available()) else (
+            device if device not in {"auto", ""} else "cpu"
+        )
+        model = EncDecSpeakerLabelModel.from_pretrained(model_name=model_name)
+        model = model.to(target)
+        model.eval()
+        result = (model, torch)
+        _MODEL_CACHE[cache_key] = result
+        return result
+
+
+def _warm_up(config: dict[str, Any], log: logging.Logger) -> None:
+    """Import torch and NeMo and load the speaker model, so the first real call does not pay for it."""
+    started = time.monotonic()
+    try:
+        _get_nemo_model(config)
+        log.info("speaker model warm-up done in %.1fs", time.monotonic() - started)
+    except Exception as exc:
+        log.warning("speaker model warm-up failed: %r", exc)
 
 
 _EMBEDDING_TIMEOUT_S = 10
@@ -595,5 +612,10 @@ def register(server) -> List[str]:
             log.warning("enrollment_sample embedding failed: %r", exc)
             return json.dumps({"error": f"embedding failed: {exc}", "quality": quality})
         return json.dumps({"embedding": emb, "quality": quality})
+
+    # Runs in its own thread: register() returns at once, so server start and /healthz do not wait.
+    # Set warm_up: false in this tool's config.yaml to go back to loading on the first call.
+    if config.get("warm_up", True):
+        threading.Thread(target=_warm_up, args=(config, log), name="speaker_model_warmup", daemon=True).start()
 
     return ["get_person_id", "identify_speaker", "enrollment_sample"]
