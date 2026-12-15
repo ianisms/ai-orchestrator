@@ -7,7 +7,8 @@
 ORCH_GRPC_BIND: "[::]:7000"
 LOG_DIR: "/ai/server/modules/orchestrator/logs"
 LOG_LEVEL: "DEBUG"
-ORCH_HOT_RELOAD: false
+# Code reloader (watchfiles) for development. Config and prompt reload are always on.
+ORCH_CODE_RELOAD: false
 ORCH_SHUTDOWN_GRACE_S: 1.0
 ORCH_START_TIMEOUT_S: 2.0
 ORCH_OUTQ_MAX: 500
@@ -30,12 +31,14 @@ ORCH_SESSION_HARD_EVICT_FACTOR: 1.25
 ORCH_HISTORY_DEGRADED_TOKENS: 512
 ORCH_TOOL_PARALLELISM: 8
 ORCH_TOOL_TIMEOUT_S: 20.0
+# true: speak the reply written after the tool results (two LLM calls per tool turn).
+# false: separate plain-style synthesis call (three LLM calls).
+ORCH_TOOL_DIRECT_ANSWER: true
 ORCH_READINESS_WAIT_S: 120.0
 ORCH_READINESS_POLL_S: 2.0
 
 # Audio defaults + barge-in
 DEFAULT_SAMPLE_RATE_HZ: 16000
-ENERGY_BARGE_IN: 0.02
 ORCH_BARGE_IN_MIN_BYTES: 640
 
 # STT
@@ -80,26 +83,19 @@ TTS_TARGET_PEAK: 0.60
 TTS_MAX_GAIN: 3.2
 TTS_FADE_MS: 10.0
 TTS_TAIL_MS: 40.0
-TTS_GATE_DB: -80
-TTS_GATE_RATIO: 0.5
+# Noise gate: read by the TTS container at start (not by the orchestrator, not hot-reloaded).
+TTS_GATE_DB: -60
+TTS_GATE_RATIO: 1.2
 TTS_GATE_ATTACK_MS: 4
-TTS_GATE_RELEASE_MS: 400
+TTS_GATE_RELEASE_MS: 700
 TTS_PITCH_SEMITONES: 0.0
 TTS_SPEAKING_RATE: 1.0
-TTS_MOOD: "custom"
+TTS_MOOD: "neutral"
 TTS_SPEAKER_ID: null
 
 # TTS mood presets (overrides when TTS_MOOD matches)
-# "custom" is the active preset — tune these to dial in the Assistant voice.
-# Other presets are kept as reference/fallback options.
+# The TTS server also selects these by prosody marker ([calm], [excited], ...) in the reply text.
 TTS_MOODS:
-  custom:
-    pitch_semitones: 0.0
-    speaking_rate: 1.0
-    sentence_pause_ms: 120
-    highpass_hz: 45.0
-    target_peak: 0.60
-    max_gain: 3.2
   neutral:
     pitch_semitones: 0.0
     speaking_rate: 1.0
@@ -108,23 +104,86 @@ TTS_MOODS:
     target_peak: 0.55
     max_gain: 3.5
   upbeat:
-    pitch_semitones: 0.8
-    speaking_rate: 1.08
-    sentence_pause_ms: 60
-    highpass_hz: 100.0
-    target_peak: 0.65
-    max_gain: 4.0
-  warm:
-    pitch_semitones: 0.2
-    speaking_rate: 1.02
-    sentence_pause_ms: 70
-    highpass_hz: 60.0
-    target_peak: 0.6
-    max_gain: 3.8
+    pitch_semitones: 1.5
+    speaking_rate: 1.35
+    sentence_pause_ms: 20
+    highpass_hz: 120.0
+    target_peak: 0.75
+    max_gain: 4.5
   warm:
     pitch_semitones: 0.4
-    speaking_rate: 1.04
-    sentence_pause_ms: 80
-    highpass_hz: 80.0
-    target_peak: 0.6
-    max_gain: 3.8
+    speaking_rate: 0.92
+    sentence_pause_ms: 150
+    highpass_hz: 45.0
+    target_peak: 0.55
+    max_gain: 3.2
+  excited:
+    pitch_semitones: 1.5
+    speaking_rate: 1.25
+    sentence_pause_ms: 30
+    highpass_hz: 140.0
+    target_peak: 0.75
+    max_gain: 4.5
+  calm:
+    pitch_semitones: -1.0
+    speaking_rate: 0.72
+    sentence_pause_ms: 350
+    highpass_hz: 25.0
+    target_peak: 0.35
+    max_gain: 2.5
+  sarcastic:
+    pitch_semitones: -0.3
+    speaking_rate: 0.84
+    sentence_pause_ms: 230
+    highpass_hz: 40.0
+    target_peak: 0.50
+    max_gain: 3.0
+  sympathetic:
+    pitch_semitones: 0.3
+    speaking_rate: 0.82
+    sentence_pause_ms: 280
+    highpass_hz: 35.0
+    target_peak: 0.42
+    max_gain: 2.8
+  curious:
+    pitch_semitones: 1.5
+    speaking_rate: 1.20
+    sentence_pause_ms: 40
+    highpass_hz: 120.0
+    target_peak: 0.68
+    max_gain: 4.2
+  conspiratorial:
+    pitch_semitones: -1.8
+    speaking_rate: 0.65
+    sentence_pause_ms: 400
+    highpass_hz: 25.0
+    target_peak: 0.30
+    max_gain: 2.0
+  playful:
+    pitch_semitones: 1.5
+    speaking_rate: 1.30
+    sentence_pause_ms: 25
+    highpass_hz: 130.0
+    target_peak: 0.72
+    max_gain: 4.5
+  confident:
+    pitch_semitones: -0.2
+    speaking_rate: 1.05
+    sentence_pause_ms: 70
+    highpass_hz: 60.0
+    target_peak: 0.70
+    max_gain: 4.2
+  tender:
+    pitch_semitones: 0.3
+    speaking_rate: 0.80
+    sentence_pause_ms: 300
+    highpass_hz: 35.0
+    target_peak: 0.38
+    max_gain: 2.5
+  teasing:
+    pitch_semitones: 1.2
+    speaking_rate: 1.25
+    sentence_pause_ms: 30
+    highpass_hz: 120.0
+    target_peak: 0.70
+    max_gain: 4.2

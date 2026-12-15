@@ -4,8 +4,39 @@ import wave
 from typing import Optional, Dict
 
 import numpy as np
+from scipy.signal import lfilter
 import torch
 from nemo.collections.tts.models import FastPitchModel, HifiGanModel
+
+try:
+    from numba import jit as _numba_jit
+
+    @_numba_jit(nopython=True, cache=True)
+    def _expander_gain_loop(desired_gain, a_a, a_r):
+        g = np.empty_like(desired_gain)
+        g_prev = 1.0
+        for i in range(len(desired_gain)):
+            g_t = desired_gain[i]
+            if g_t < g_prev:
+                a = a_a
+            else:
+                a = a_r
+            g_cur = a * g_prev + (1.0 - a) * g_t
+            g[i] = g_cur
+            g_prev = g_cur
+        return g
+
+    _HAS_NUMBA = True
+except ImportError:
+    _HAS_NUMBA = False
+
+
+def _semitones_to_pitch_offset(semitones: float) -> float:
+    """Convert semitones to FastPitch pitch offset.
+    Scale factor tunable per model via TTS_PITCH_SCALE env var."""
+    if abs(semitones) < 1e-3:
+        return 0.0
+    return semitones * float(os.getenv("TTS_PITCH_SCALE", "60.0"))
 
 
 class NemoTTSEngine:
@@ -32,16 +63,12 @@ class NemoTTSEngine:
     def _highpass_1pole(audio: np.ndarray, sr: int, cutoff_hz: float) -> np.ndarray:
         if cutoff_hz <= 0:
             return audio
-
         dt = 1.0 / sr
         rc = 1.0 / (2.0 * np.pi * cutoff_hz)
         alpha = rc / (rc + dt)
-
-        y = np.empty_like(audio)
-        y[0] = audio[0]
-        for i in range(1, len(audio)):
-            y[i] = alpha * (y[i - 1] + audio[i] - audio[i - 1])
-        return y
+        b = np.array([alpha, -alpha], dtype=np.float64)
+        a = np.array([1.0, -alpha], dtype=np.float64)
+        return lfilter(b, a, audio).astype(np.float32)
 
     @staticmethod
     def _resample(audio: np.ndarray, new_len: int) -> np.ndarray:
@@ -103,25 +130,24 @@ class NemoTTSEngine:
         attack_ms = max(0.1, float(attack_ms))
         release_ms = max(0.1, float(release_ms))
 
-        a_a = np.exp(-1.0 / (sr * (attack_ms / 1000.0))).astype(np.float32)
-        a_r = np.exp(-1.0 / (sr * (release_ms / 1000.0))).astype(np.float32)
+        a_a = float(np.exp(-1.0 / (sr * (attack_ms / 1000.0))))
+        a_r = float(np.exp(-1.0 / (sr * (release_ms / 1000.0))))
 
-        g = np.empty_like(desired_gain, dtype=np.float32)
-        g_prev = 1.0
-
-        for i in range(len(desired_gain)):
-            g_t = desired_gain[i]
-
-            # If gain is decreasing (more attenuation) -> attack
-            # If gain is increasing (less attenuation) -> release
-            if g_t < g_prev:
-                a = a_a
-            else:
-                a = a_r
-
-            g_cur = a * g_prev + (1.0 - a) * g_t
-            g[i] = g_cur
-            g_prev = g_cur
+        if _HAS_NUMBA:
+            g = _expander_gain_loop(desired_gain, a_a, a_r)
+        else:
+            # Fallback: original Python loop
+            g = np.empty_like(desired_gain, dtype=np.float32)
+            g_prev = 1.0
+            for i in range(len(desired_gain)):
+                g_t = desired_gain[i]
+                if g_t < g_prev:
+                    a = a_a
+                else:
+                    a = a_r
+                g_cur = a * g_prev + (1.0 - a) * g_t
+                g[i] = g_cur
+                g_prev = g_cur
 
         return x * g
 
@@ -129,22 +155,37 @@ class NemoTTSEngine:
     def _f_or_default(val, default):
         return default if val is None else float(val)
 
+    @staticmethod
+    def _pitch_shift_resample(audio: np.ndarray, sr: int, semitones: float) -> np.ndarray:
+        """Shift pitch by resampling: resample to change pitch, then stretch back to original length."""
+        import scipy.signal as sig
+        ratio = 2.0 ** (semitones / 12.0)
+        # Resample to shifted length (changes pitch + duration)
+        new_len = int(round(len(audio) / ratio))
+        if new_len < 2:
+            return audio
+        shifted = sig.resample(audio, new_len).astype(np.float32)
+        # Resample back to original length (restores duration, keeps pitch)
+        restored = sig.resample(shifted, len(audio)).astype(np.float32)
+        return restored
+
     # ------------------------------------------------------------
     # Main synthesis
     # ------------------------------------------------------------
     @torch.no_grad()
-    def synthesize_pcm16(self, text: str, opts: Optional[Dict] = None) -> np.ndarray:
+    def synthesize_raw(self, text: str, opts: dict | None = None) -> np.ndarray:
+        """GPU phase: text -> raw float32 audio (no DSP). Must be called under gpu_lock."""
         opts = opts or {}
-
         text = (text or "").strip()
         if not text:
-            print("NemoTTSEngine: synthesize_pcm16 called with empty text; returning silence")
-            return self.silence_pcm16(self.sample_rate, ms=50)
-        else:
-            print(f"NemoTTSEngine: synthesizing text {text} of length {len(text)}")
+            return np.zeros(max(1, int(self.sample_rate * 0.05)), dtype=np.float32)
 
         tokens = self.fastpitch.parse(text).to(self.device)
-        spec = self.fastpitch.generate_spectrogram(tokens=tokens)
+
+        speaking_rate = self._f_or_default(opts.get("speaking_rate"), float(os.getenv("TTS_SPEAKING_RATE", "1.0")))
+        pace = speaking_rate if abs(speaking_rate - 1.0) > 1e-3 else 1.0
+
+        spec = self.fastpitch.generate_spectrogram(tokens=tokens, pace=pace)
 
         try:
             audio = self.hifigan.convert_spectrogram_to_audio(spec=spec)
@@ -153,59 +194,61 @@ class NemoTTSEngine:
 
         audio = audio.detach().cpu().numpy().squeeze().astype(np.float32)
 
-        # ---- DC offset ----
+        # Apply pitch shift in audio domain via resampling (clean, no buzzing)
+        pitch_semitones = self._f_or_default(opts.get("pitch_semitones"), float(os.getenv("TTS_PITCH_SEMITONES", "0.0")))
+        if abs(pitch_semitones) > 0.05:
+            audio = self._pitch_shift_resample(audio, self.sample_rate, pitch_semitones)
+
+        return audio
+
+    def apply_dsp(self, audio: np.ndarray, opts: dict | None = None) -> np.ndarray:
+        """CPU phase: raw float32 audio -> processed PCM16. No GPU needed."""
+        opts = opts or {}
+
+        # DC offset
         if len(audio) >= int(self.sample_rate * 0.15):
+            audio = audio.copy()  # don't mutate input
             audio -= float(np.mean(audio))
 
-        # ---- Mood-ish controls (simple DSP) ----
-        pitch_semitones = self._f_or_default(opts.get("pitch_semitones"), float(os.getenv("TTS_PITCH_SEMITONES", "0.0")))
-        speaking_rate = self._f_or_default(opts.get("speaking_rate"), float(os.getenv("TTS_SPEAKING_RATE", "1.0")))
-        audio = self._pitch_shift(audio, pitch_semitones)
-        audio = self._time_stretch(audio, speaking_rate)
-
-        # ---- High-pass ----
+        # High-pass
         hp = self._f_or_default(opts.get("highpass_hz"), float(os.getenv("TTS_HIGHPASS_HZ", "0")))
         if hp > 0:
             audio = self._highpass_1pole(audio, self.sample_rate, hp)
 
-        # ---- Noise gate / expander (smoothed) ----
+        # Noise gate / expander
         gate_db = self._f_or_default(opts.get("gate_threshold_db"), float(os.getenv("TTS_GATE_DB", "-58")))
         gate_ratio = self._f_or_default(opts.get("gate_ratio"), float(os.getenv("TTS_GATE_RATIO", "2.0")))
-        gate_attack_ms = self._f_or_default(opts.get("gate_attack_ms"), float(os.getenv("TTS_GATE_ATTACK_MS", "8")))
-        gate_release_ms = self._f_or_default(opts.get("gate_release_ms"), float(os.getenv("TTS_GATE_RELEASE_MS", "120")))
+        gate_attack = self._f_or_default(opts.get("gate_attack_ms"), float(os.getenv("TTS_GATE_ATTACK_MS", "8")))
+        gate_release = self._f_or_default(opts.get("gate_release_ms"), float(os.getenv("TTS_GATE_RELEASE_MS", "120")))
+        audio = self._expander_smoothed_gain(audio, self.sample_rate, gate_db, gate_ratio, gate_attack, gate_release)
 
-        audio = self._expander_smoothed_gain(
-            audio,
-            sr=self.sample_rate,
-            threshold_db=gate_db,
-            ratio=gate_ratio,
-            attack_ms=gate_attack_ms,
-            release_ms=gate_release_ms,
-        )
-
-        # ---- Gain control ----
+        # Gain
         target_peak = self._f_or_default(opts.get("target_peak"), float(os.getenv("TTS_TARGET_PEAK", "0.55")))
         max_gain = self._f_or_default(opts.get("max_gain"), float(os.getenv("TTS_MAX_GAIN", "3.5")))
-
         peak = float(np.max(np.abs(audio)) + 1e-9)
         if peak < target_peak:
-            audio *= min(max_gain, target_peak / peak)
+            audio = audio * min(max_gain, target_peak / peak)
 
-        # ---- Fade ----
+        # Fade
         fade_ms = self._f_or_default(opts.get("fade_ms"), float(os.getenv("TTS_FADE_MS", "4")))
         fade_n = min(int(self.sample_rate * fade_ms / 1000.0), len(audio) // 10)
         if fade_n > 0:
+            audio = audio.copy()
             ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
             audio[:fade_n] *= ramp
             audio[-fade_n:] *= ramp[::-1]
 
-        # ---- Tail ----
+        # Tail
         tail_ms = self._f_or_default(opts.get("tail_ms"), float(os.getenv("TTS_TAIL_MS", "16")))
         if tail_ms > 0:
             audio = np.concatenate([audio, np.zeros(int(self.sample_rate * tail_ms / 1000.0), dtype=np.float32)])
 
         audio = np.clip(audio, -1.0, 1.0)
         return (audio * 32767.0).astype(np.int16)
+
+    def synthesize_pcm16(self, text: str, opts: Optional[Dict] = None) -> np.ndarray:
+        raw = self.synthesize_raw(text, opts)
+        return self.apply_dsp(raw, opts)
 
     def synthesize_wav(self, text: str, opts: Optional[Dict] = None) -> bytes:
         pcm16 = self.synthesize_pcm16(text, opts)
