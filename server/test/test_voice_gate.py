@@ -300,4 +300,3 @@ def test_position_tools_on_a_garage_door_are_high_risk(tool):
     assert classify(tool, {"name": "Garage Door", "position": 100}, cfg()) == HIGH
     assert classify(tool, {"name": "Blinds", "device_class": ["garage"], "position": 100}, cfg()) == HIGH
     assert classify(tool, {"name": "Living Room Blinds", "position": 50}, cfg()) == WRITE
-
