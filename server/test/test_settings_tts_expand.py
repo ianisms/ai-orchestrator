@@ -12,18 +12,21 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-MODULES_ROOT = Path("/ai/server/modules")
-SERVER_ROOT = Path("/ai/server")
-if str(SERVER_ROOT) not in sys.path:
-    sys.path.insert(0, str(SERVER_ROOT))
-if str(MODULES_ROOT) not in sys.path:
-    sys.path.insert(0, str(MODULES_ROOT))
+# Three packages are named "tools": /ai/server/tools (old registry), modules/tools (the
+# registry the orchestrator uses) and modules/orchestrator/tools (the MCP client). The
+# orchestrator runs with modules/ ahead of modules/orchestrator on sys.path, so this file
+# sets the same order whatever the working directory is. Import errors are raised: a test
+# that cannot import must fail, not report "OK (skipped=N)".
+MODULES_ROOT = Path(__file__).resolve().parents[1] / "modules"
+ORCH_ROOT = MODULES_ROOT / "orchestrator"
+for _p in (ORCH_ROOT, MODULES_ROOT):
+    while str(_p) in sys.path:
+        sys.path.remove(str(_p))
+    sys.path.insert(0, str(_p))
 
-IMPORT_ERROR = None
-try:
-    from orchestrator.config.settings import Settings
-except Exception as exc:
-    IMPORT_ERROR = exc
+from orchestrator.config.settings import Settings  # noqa: E402
+
+IMPORT_ERROR = None  # the skipIf decorators below are now no-ops
 
 
 @unittest.skipIf(IMPORT_ERROR is not None, f"missing deps: {IMPORT_ERROR!r}")

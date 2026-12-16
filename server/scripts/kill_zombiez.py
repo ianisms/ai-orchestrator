@@ -18,7 +18,7 @@ def pgrep(pattern: str) -> list[int]:
     except subprocess.CalledProcessError:
         return []
 
-def safe_kill(pids: Iterable[int], sig=signal.SIGKILL):
+def safe_kill(pids: Iterable[int], sig=signal.SIGKILL, dry_run: bool = True):
     me = os.getpid()
     parent = os.getppid()
     for pid in pids:
@@ -27,9 +27,12 @@ def safe_kill(pids: Iterable[int], sig=signal.SIGKILL):
         # skip any process that contains kill-zombiez in its cmdline
         try:
             cmd = subprocess.check_output(["ps", "-p", str(pid), "-o", "args="], text=True).strip()
-            if "kill-zombiez" in cmd:
+            if "kill-zombiez" in cmd or "kill_zombiez" in cmd:
                 continue
         except subprocess.CalledProcessError:
+            continue
+        if dry_run:
+            print(f"[dry-run] would kill {pid}: {cmd}")
             continue
         try:
             os.kill(pid, sig)
@@ -39,6 +42,12 @@ def safe_kill(pids: Iterable[int], sig=signal.SIGKILL):
             pass
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="SIGKILL every process whose command line contains one of: " + ", ".join(TARGETS)
+    )
+    parser.add_argument("--kill", action="store_true", help="Really kill. Without this flag the matches are only listed.")
+    args = parser.parse_args()
+
     subprocess.call("clear")
 
     print("=" * 80)
@@ -46,7 +55,11 @@ def main():
     print("=" * 80)
 
     for pat in TARGETS:
-        safe_kill(pgrep(pat), signal.SIGKILL)
+        safe_kill(pgrep(pat), signal.SIGKILL, dry_run=not args.kill)
+
+    if not args.kill:
+        print(" Dry run: nothing was killed. Pass --kill to really do it.")
+        return
 
     print("=" * 80)
     print(" 🗡️🧟  All zombiez have been safely terminated... Safe to roam now 😁")

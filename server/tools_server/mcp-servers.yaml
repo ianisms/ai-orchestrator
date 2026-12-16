@@ -1,66 +1,71 @@
 mcp_servers:
   - name: "homeassistant"
     # url: "https://homeassistant.local:8123/api/mcp"
-    url: "https://homeassistant.local:8123/api/mcp"
+    # /api/mcp/assist serves only the Assist tools (27 on Home Assistant 2026.12) and accepts a non-admin token.
+    # /api/mcp serves every MCP tool Home Assistant has (several hundred with admin and add-on tools).
+    url: "https://homeassistant.local:8123/api/mcp/assist"
     verify_ssl: false
     sse_method: "POST"
     headers:
       Authorization: "Bearer ${HOMEASSISTANT_TOKEN}"
 
+    # The allowlist stays as a second guard: if the URL is ever set back to /api/mcp, all of its tools
+    # together are far over the LLM's 32k context. Names are the raw upstream names (<domain>__<Tool>).
+    allowed_tools:
+      - "homeassistant__GetLiveContext"
+      - "intent__HassTurnOn"
+      - "intent__HassTurnOff"
+      - "intent__HassSetPosition"
+      - "intent__HassStopMoving"
+      - "intent__HassCancelAllTimers"
+      - "light__HassLightSet"
+      - "climate__HassClimateSetTemperature"
+      - "fan__HassFanSetSpeed"
+      - "humidifier__HassHumidifierSetpoint"
+      - "humidifier__HassHumidifierMode"
+      - "media_player__HassMediaPause"
+      - "media_player__HassMediaUnpause"
+      - "media_player__HassMediaNext"
+      - "media_player__HassMediaPrevious"
+      - "media_player__HassSetVolume"
+      - "media_player__HassSetVolumeRelative"
+      - "media_player__HassMediaPlayerMute"
+      - "media_player__HassMediaPlayerUnmute"
+      - "media_player__search_media"
+      - "media_player__play_media"
+      - "todo__HassListAddItem"
+      - "todo__HassListCompleteItem"
+      - "todo__HassListRemoveItem"
+
     denied_tools:
-      - "GetDateTime"   # duplicates tools_server current_time
+      - "llm__GetDateTime"   # duplicates tools_server current_time (2026.9 name; the old key "GetDateTime" matched nothing)
 
     overrides:
       tools:
-        homeassistant__HassTurnOn:
-          description: "Turn on/open/press a device in Home Assistant. For locks, this performs a lock action. Prefer using name. Use device_classes to disambiguate (light for lights, door for locks) when it helps."
+        # Live upstream names. An override is looked up by the upstream name (<domain>__<Tool>) or by the
+        # proxy name (homeassistant__<domain>_<Tool>). "params" replaces the whole input schema, so it
+        # must be a complete JSON schema.
+        # Benchmarked 2026-12-14: with the upstream text "Lock the front door" unlocked in 2 of 5 trials.
+        # Only a required name is advertised: a call with just an area or just a domain acts on every
+        # matching entity, and HassTurnOff on a lock is an unlock. Named groups cover rooms ("Kitchen Lights").
+        intent__HassTurnOn:
+          description: "Turns on/opens/presses a device or entity. On a lock this LOCKS it. Use for requests like 'turn on', 'activate', 'enable', or 'lock'."
           params:
-            name:
-              description: "Exact device name (examples: 'Hallway Lights', 'Front Door Lock')."
-              type: "string"
-            area:
-              description: "Area/room only when user explicitly says 'in the <area>' or '<area> room/area' and no exact device name is given."
-              type: "string"
-            floor:
-              description: "Floor only if user explicitly names a floor."
-              type: "string"
-            device_classes:
-              description: "Optional disambiguation filter. Use ['light'] for lights. Use ['lock'] for door locks."
-              type: "array"
-              items:
+            type: "object"
+            properties:
+              name:
                 type: "string"
-                enum:
-                  - light
-                  - switch
-                  - outlet
-                  - door
-                  - garage
-                  - lock
-
-        homeassistant__HassTurnOff:
-          description: "Turn off/close a device in Home Assistant. For locks, this performs an unlock action. Prefer using name. Use device_classes to disambiguate (light for lights, door for locks) when it helps."
+                description: "Exact name of the one device, group, scene or script to turn on, lock, open or run, e.g. 'Kitchen Lights', 'Front Door Lock'."
+            required: ["name"]
+        intent__HassTurnOff:
+          description: "Turns off/closes a device or entity. On a lock this UNLOCKS it, so never use this tool when the user asks to lock something. Use for requests like 'turn off', 'deactivate', 'disable', or 'unlock'."
           params:
-            name:
-              description: "Exact device name (examples: 'Kitchen Lights', 'Kitchen Side Door Lock')."
-              type: "string"
-            area:
-              description: "Area/room only when user explicitly says 'in the <area>' or '<area> room/area' and no exact device name is given."
-              type: "string"
-            floor:
-              description: "Floor only if user explicitly names a floor."
-              type: "string"
-            device_classes:
-              description: "Optional disambiguation filter. Use ['light'] for lights. Use ['door'] for door locks."
-              type: "array"
-              items:
+            type: "object"
+            properties:
+              name:
                 type: "string"
-                enum:
-                  - light
-                  - switch
-                  - outlet
-                  - door
-                  - garage
-                  - lock
+                description: "Exact name of the one device, group, scene or script to turn off, unlock or close, e.g. 'Kitchen Lights', 'Front Door Lock'."
+            required: ["name"]
 
         homeassistant__GetLiveContext:
-          description: "Get the current state of all Home Assistant entities for live context. Always use before answering state questions."
+          description: "Read the current state of Home Assistant devices. Filter with domain only: 'binary_sensor' for doors, windows and motion (state 'on' means open or detected, 'off' means closed), 'lock', 'light', 'media_player', 'sensor', 'climate', 'cover', 'fan', 'switch'. name and area must be exact Home Assistant names, so leave them out unless you copy a name from an earlier result. If the device asked about is not in the result, it does not exist in this home: say so."

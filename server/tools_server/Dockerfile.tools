@@ -10,6 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
+# Speaker model used by get_person_id and speaker_identity. Downloaded at build time so it
+# survives container recreation and the first request does not wait for a download.
+RUN python -c "from nemo.collections.asr.models import EncDecSpeakerLabelModel as M; M.from_pretrained(model_name='titanet_large')"
+
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONPATH=/app

@@ -12,6 +12,7 @@ from collections import deque
 
 from modules.speaker.audio_capture import AudioCapture, MicConfig
 from modules.speaker.config import AppConfig
+from modules.speaker.wake_playback import PlaybackActivity
 from modules.speaker.events_bus import EventBus
 from modules.speaker.wake_listener import WakeListener
 from modules.speaker.capture_streamer import CaptureStreamer
@@ -19,6 +20,7 @@ from modules.speaker.playback_worker import PlaybackWorker
 from modules.speaker.logging_utils import setup_logger
 from modules.speaker.reload import watch_for_reload
 from modules.speaker.wakeword_loop import WakewordConfig
+from modules.speaker.wake_preroll import WakePreroll
 from modules.speaker.state_machine import SpeakerStateMachine
 
 
@@ -50,6 +52,25 @@ async def _supervise(
         delay = min(max_restart_delay_s, delay * 2.0)
 
 
+def _feed_wake_only(wake_q: asyncio.Queue[bytes], frame: bytes, mic_channels: int) -> None:
+    """wake_during_playback: let the wake detector, and nothing else, hear a
+    microphone frame captured while the loudspeaker is active."""
+    if mic_channels > 1:
+        try:
+            s = np.frombuffer(frame, dtype=np.int16).reshape(-1, mic_channels).astype(np.float32)
+            frame = np.clip(s.mean(axis=1), -32768, 32767).astype(np.int16).tobytes()
+        except Exception:
+            pass
+    try:
+        wake_q.put_nowait(frame)
+    except asyncio.QueueFull:
+        try:
+            _ = wake_q.get_nowait()
+            wake_q.put_nowait(frame)
+        except Exception:
+            pass
+
+
 async def tee_mic(
     mic_q: asyncio.Queue[bytes],
     wake_q: asyncio.Queue[bytes],
@@ -61,10 +82,12 @@ async def tee_mic(
     capturing_evt: asyncio.Event,
     mic_channels: int = 1,
     prebuffer: deque[bytes] | None = None,
+    wake_gate: WakePreroll | None = None,
     echo_suppress_enable: bool = False,
     echo_suppress_max_attenuation: float = 0.35,
     playback_state: dict | None = None,
     barge_q: asyncio.Queue[bytes] | None = None,
+    wake_during_playback: bool = False,
 ):
     log = logging.getLogger("speaker.tee")
     log_every = 100
@@ -76,8 +99,14 @@ async def tee_mic(
         if not frame:
             continue
 
+        # Legacy rule: drop from the utterance path while anything plays. With
+        # the fast wake start the gate also decides what happens around the chime.
+        drop_for_playback = playing_evt.is_set()
+        if wake_gate is not None:
+            drop_for_playback = wake_gate.drop_frame(time.monotonic(), drop_for_playback)
+
         # During playback, feed barge-in monitor but skip normal utterance path.
-        if playing_evt.is_set():
+        if drop_for_playback:
             if barge_q is not None:
                 try:
                     barge_q.put_nowait(frame)
@@ -87,6 +116,8 @@ async def tee_mic(
                         barge_q.put_nowait(frame)
                     except Exception:
                         pass
+            if wake_during_playback:
+                _feed_wake_only(wake_q, frame, mic_channels)
             continue
 
         # Briefly ignore audio right after playback finishes to avoid
@@ -94,6 +125,8 @@ async def tee_mic(
         if last_playback_end.get("ts", 0) > 0 and not capturing_evt.is_set():
             guard_s = playback_guard_ms / 1000.0
             if time.monotonic() - last_playback_end["ts"] < guard_s:
+                if wake_during_playback:
+                    _feed_wake_only(wake_q, frame, mic_channels)
                 continue
 
         # Downmix to mono if capture provided multi-channel
@@ -142,7 +175,9 @@ async def tee_mic(
                 pass
 
         # Feed utterance only when not playing (to avoid capturing playback)
-        if not playing_evt.is_set():
+        if not drop_for_playback:
+            if wake_gate is not None:
+                wake_gate.push(time.monotonic(), frame)
             try:
                 utt_q.put_nowait(frame)
             except asyncio.QueueFull:
@@ -173,6 +208,8 @@ async def _health_monitor(cfg: AppConfig, stop_evt: asyncio.Event):
                 "ts": time.time(),
                 "server_reachable": reachable,
                 "server_target": cfg.server_target,
+                "interval_s": interval_s,
+                "timeout_s": timeout_s,
             }
             with open(health_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f)
@@ -207,6 +244,10 @@ async def _health_monitor(cfg: AppConfig, stop_evt: asyncio.Event):
                 log.error("SERVER UNREACHABLE: %s — check that the server is running", cfg.server_target)
                 was_reachable = reachable
                 _write_health(reachable)
+            else:
+                # No change: still refresh "ts" so docker/healthcheck.py can tell a
+                # live client from a hung one.
+                _write_health(reachable)
 
             try:
                 await asyncio.wait_for(stop_evt.wait(), timeout=interval_s)
@@ -221,10 +262,12 @@ async def _health_monitor(cfg: AppConfig, stop_evt: asyncio.Event):
 
 def _attest_device(cfg: AppConfig):
     """Boot-time device identity. Returns the DeviceAttestClient, or None when
-    disabled or when attestation failed (logged). Failure does not stop the
-    client today: nothing on the server refuses a stream without a credential
-    yet, and a speaker that cannot talk is worse than one that is logged as
-    unattested. That changes when enforcement lands (security/DEVICE_IDENTITY.md)."""
+    disabled or when setup failed (logged). A failed first attestation does not
+    stop the client: the credential is re-requested on every connect through
+    the gRPC metadata provider, so a speaker that boots before the orchestrator
+    still attests once the orchestrator is up. If the orchestrator runs with
+    DEVICE_IDENTITY_REQUIRE it refuses the stream until that succeeds
+    (security/SESSION_BINDING.md)."""
     if not bool(getattr(cfg, "device_identity_enable", False)):
         return None
     log = logging.getLogger("speaker.device_identity")
@@ -255,14 +298,33 @@ async def main():
     cfg = AppConfig.from_yaml()
     setup_logger("speaker", cfg.log_path, level=str(getattr(cfg, "log_level", "INFO")))
 
-    # INTEGRATION POINT: the credential this returns is what grpc_client.py would
-    # send as x-device-credential metadata on Converse. That wiring is not done.
-    device_client = await asyncio.to_thread(_attest_device, cfg)  # noqa: F841
+    # The device credential rides on every Converse call as x-device-credential:
+    # the streamer asks the attest client for a live credential at each connect
+    # (DeviceAttestClient.grpc_metadata re-attests when it is missing or stale).
+    device_client = await asyncio.to_thread(_attest_device, cfg)
 
     stop_evt = asyncio.Event()
     reload_evt = asyncio.Event()
     playing_evt = asyncio.Event()
     capturing_evt = asyncio.Event()
+    wake_during_playback = bool(getattr(cfg, "wake_during_playback", False))
+    playback_activity = PlaybackActivity() if wake_during_playback else None
+
+    def _playback_active() -> bool:
+        return playing_evt.is_set() or playback_activity.active(time.monotonic())
+
+    async def _wake_interrupt() -> None:
+        # Called for every wake word when wake_during_playback is on.
+        # No await between the two steps: the turn stops queueing audio before
+        # the queue is emptied, so nothing of the old reply can slip in after.
+        sounding = _playback_active()
+        aborted = capture_streamer.abort_current_turn(sounding)
+        if sounding:
+            await playback_worker.interrupt("wake")
+        if sounding or aborted:
+            logging.getLogger("speaker.wake").info(
+                "wake word interrupt: playback_stopped=%s turn_abandoned=%s", sounding, aborted
+            )
 
     mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=512)
     wake_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=512)
@@ -276,6 +338,14 @@ async def main():
     playback_state = {"ts": 0.0, "rms": 0.0}
     preroll_frames = max(1, int(getattr(cfg, "wake_preroll_ms", 400) / max(1, int(cfg.mic_frame_ms))))
     prebuffer: deque[bytes] = deque(maxlen=preroll_frames)
+    wake_gate: WakePreroll | None = None
+    if bool(getattr(cfg, "wake_fast_start", False)):
+        wake_gate = WakePreroll(
+            frame_ms=int(cfg.mic_frame_ms),
+            ring_ms=min(5000, max(0, int(getattr(cfg, "wake_fast_ring_ms", 2000)))),
+            chime_policy=str(getattr(cfg, "wake_fast_chime", "drop")),
+            chime_guard_ms=int(getattr(cfg, "wake_fast_chime_guard_ms", 250)),
+        )
 
     try:
         if str(getattr(cfg, "audio_cpu_affinity", "")).strip():
@@ -323,6 +393,7 @@ async def main():
             sample_rate_hz=cfg.mic_sample_rate_hz,
             infer_chunk_ms=cfg.wake_infer_chunk_ms,
             channels=1,  # wakeword runs on mono
+            playback_threshold=float(getattr(cfg, "wake_playback_threshold", 0.8)) if wake_during_playback else 0.0,
         ),
         wake_q=wake_q,
         bus=bus,
@@ -330,9 +401,12 @@ async def main():
         sample_rate=cfg.mic_sample_rate_hz,
         playing_evt=playing_evt,
         fsm=fsm,
+        playback_active=_playback_active if wake_during_playback else None,
+        interrupt_playback=_wake_interrupt if wake_during_playback else None,
         chime_freq_hz=float(getattr(cfg, "wake_chime_freq_hz", 880.0)),
         chime_ms=int(getattr(cfg, "wake_chime_ms", 140)),
         chime_enable=bool(getattr(cfg, "wake_chime_enable", True)),
+        wake_gate=wake_gate,
     )
 
     capture_streamer = CaptureStreamer(
@@ -341,12 +415,14 @@ async def main():
         playback_q=playback_q,
         bus=bus,
         prebuffer=prebuffer,
+        wake_gate=wake_gate,
         playing_evt=playing_evt,
         capturing_evt=capturing_evt,
         last_playback_end=last_playback_end,
         fsm=fsm,
         barge_q=barge_q if bool(getattr(cfg, "barge_in_enable", True)) else None,
         barge_in_evt=barge_in_evt if bool(getattr(cfg, "barge_in_enable", True)) else None,
+        metadata_provider=device_client.grpc_metadata if device_client is not None else None,
     )
 
     playback_worker = PlaybackWorker(
@@ -364,6 +440,7 @@ async def main():
         rt_priority=int(getattr(cfg, "audio_rt_priority", 0)),
         playback_state=playback_state,
         barge_in_evt=barge_in_evt if bool(getattr(cfg, "barge_in_enable", True)) else None,
+        activity=playback_activity,
     )
 
     async def _run_mic():
@@ -381,10 +458,12 @@ async def main():
             capturing_evt=capturing_evt,
             mic_channels=getattr(cfg, "mic_channels", 1),
             prebuffer=prebuffer,
+            wake_gate=wake_gate,
             echo_suppress_enable=bool(getattr(cfg, "echo_suppress_enable", False)),
             echo_suppress_max_attenuation=float(getattr(cfg, "echo_suppress_max_attenuation", 0.35)),
             playback_state=playback_state,
             barge_q=barge_q if bool(getattr(cfg, "barge_in_enable", True)) else None,
+            wake_during_playback=wake_during_playback,
         )
 
     async def _run_wake():

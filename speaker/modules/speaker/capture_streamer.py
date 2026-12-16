@@ -29,12 +29,15 @@ class CaptureStreamer:
         fsm: Optional[SpeakerStateMachine] = None,
         barge_q: Optional[asyncio.Queue] = None,
         barge_in_evt: Optional[asyncio.Event] = None,
+        wake_gate=None,
+        metadata_provider=None,
     ):
         self.cfg = cfg
         self.capture_q = capture_q
         self.playback_q = playback_q
         self.bus = bus
         self.prebuffer = prebuffer
+        self._wake_gate = wake_gate  # WakePreroll when wake_fast_start is on, else None
         self.playing_evt = playing_evt or asyncio.Event()
         self.capturing_evt = capturing_evt or asyncio.Event()
         self.last_playback_end = last_playback_end or {"ts": 0.0}
@@ -67,12 +70,14 @@ class CaptureStreamer:
                 stt_send_timeout_ms=int(getattr(cfg, "stt_send_timeout_ms", 12000)),
                 stop_capture_on_first_tts_audio=bool(getattr(cfg, "stop_capture_on_first_tts_audio", True)),
                 stop_on_thinking=bool(getattr(cfg, "stop_on_thinking", True)),
-                keepalive_time_ms=int(getattr(cfg, "grpc_keepalive_time_ms", 5000)),
-                keepalive_timeout_ms=int(getattr(cfg, "grpc_keepalive_timeout_ms", 3000)),
+                keepalive_time_ms=int(getattr(cfg, "grpc_keepalive_time_ms", 310000)),
+                keepalive_timeout_ms=int(getattr(cfg, "grpc_keepalive_timeout_ms", 10000)),
+                keepalive_permit_without_calls=bool(getattr(cfg, "grpc_keepalive_permit_without_calls", False)),
                 connect_max_attempts=int(getattr(cfg, "grpc_connect_max_attempts", 8)),
                 connect_ready_timeout_ms=int(getattr(cfg, "grpc_connect_ready_timeout_ms", 4000)),
                 verbose=bool(getattr(cfg, "verbose", False)),
                 stream_log_every_n=max(1, int(getattr(cfg, "stream_log_every_n", 50))),
+                metadata_provider=metadata_provider,
             )
         )
         self.log = logging.getLogger("speaker.capture")
@@ -83,6 +88,23 @@ class CaptureStreamer:
         self._barge_in_evt = barge_in_evt
         self._barge_in_prebuffer: list[bytes] = []
         self._conversation_id: str = self._load_conversation_id()
+        self._turn_cancel_evt: Optional[asyncio.Event] = None  # cancel event of the turn in progress
+        self._turn_woken = False  # the turn in progress was started by the wake word
+        self._wake_abort = False
+
+    def abort_current_turn(self, reply_sounding: bool) -> bool:
+        """wake_during_playback: the wake word fired. Abandon the turn in progress
+        if its reply is playing or still arriving (reply_sounding), or if it was
+        started without a wake word (barge-in, follow-up): the wake word then
+        belongs to a new turn. A turn that the wake word itself started and that
+        has no reply yet is left alone. Returns True if a turn was abandoned."""
+        if self._turn_cancel_evt is None or not self.capturing_evt.is_set():
+            return False
+        if not reply_sounding and self._turn_woken:
+            return False
+        self._wake_abort = True
+        self._turn_cancel_evt.set()
+        return True
 
     async def _enqueue_playback_chunk(self, turn_id: str, chunk: tuple) -> None:
         high = max(1, int(getattr(self.cfg, "playback_backpressure_high_watermark", 384)))
@@ -134,7 +156,7 @@ class CaptureStreamer:
                     self.log.info("wakeword event received conversation_id=%s", self._conversation_id)
                     self.followup_count = 0
                     await self.fsm.force(SpeakerState.CAPTURING)
-                    await self._capture_and_stream(reset_context=True)
+                    await self._capture_and_stream(reset_context=True, wake_ts=evt.ts)
                     await self.fsm.force(SpeakerState.IDLE)
                 elif isinstance(evt, BargeinEvent):
                     prebuffer = self._barge_in_prebuffer[:]
@@ -167,7 +189,13 @@ class CaptureStreamer:
                 barge_task.cancel()
                 await asyncio.gather(barge_task, return_exceptions=True)
 
-    async def _capture_and_stream(self, *, reset_context: bool, prebuffer_frames: Optional[list[bytes]] = None):
+    async def _capture_and_stream(
+        self,
+        *,
+        reset_context: bool,
+        prebuffer_frames: Optional[list[bytes]] = None,
+        wake_ts: Optional[float] = None,
+    ):
         turn_id = f"{self.cfg.session_id_base}-{int(time.monotonic() * 1000)}"
         turn_start = time.monotonic()
         self.log.info("capture start turn_id=%s reset=%s", turn_id, reset_context)
@@ -179,6 +207,9 @@ class CaptureStreamer:
         if self._barge_in_evt is not None:
             self._barge_in_evt.clear()
         turn_cancel_evt = asyncio.Event()
+        self._turn_cancel_evt = turn_cancel_evt
+        self._turn_woken = bool(reset_context)
+        self._wake_abort = False
 
         async def _barge_relay():
             if self._barge_in_evt is None:
@@ -191,7 +222,38 @@ class CaptureStreamer:
         first_chunk: Optional[tuple] = None
         skip_until = 0.0
 
-        if prebuffer_frames is None:
+        # Fast wake start: no chime wait, no skip, no settle. Throw away what is
+        # queued from idle and start with the frames recorded since the detector
+        # fired. No await between the drain and the refill, so tee_mic cannot
+        # interleave and nothing is lost or duplicated.
+        fast_start = False
+        if prebuffer_frames is None and wake_ts is not None and self._wake_gate is not None:
+            fast_start = True
+            stale = 0
+            try:
+                while True:
+                    self.capture_q.get_nowait()
+                    stale += 1
+            except asyncio.QueueEmpty:
+                pass
+            offset_s = float(getattr(self.cfg, "wake_fast_start_offset_ms", 0)) / 1000.0
+            preroll = self._wake_gate.frames_since(wake_ts + offset_s)
+            if offset_s > 0:
+                skip_until = wake_ts + offset_s  # mic_iter drops live frames until then
+            for frame in preroll:
+                try:
+                    self.capture_q.put_nowait(frame)
+                except asyncio.QueueFull:
+                    break
+            self.log.info(
+                "fast wake start turn_id=%s wake_to_start_ms=%d preroll_frames=%s stale_discarded=%s",
+                turn_id,
+                int((time.monotonic() - wake_ts) * 1000),
+                len(preroll),
+                stale,
+            )
+
+        if prebuffer_frames is None and not fast_start:
             # Drop any stale frames (e.g., wakeword audio) before we begin.
             drained = 0
             max_drain = max(0, int(self.cfg.drain_max_frames))
@@ -205,12 +267,12 @@ class CaptureStreamer:
                 self.log.debug("drained stale frames=%s before start", drained)
 
         # Wait briefly after playback to avoid recording speaker output.
-        if self.last_playback_end.get("ts", 0):
+        if self.last_playback_end.get("ts", 0) and not fast_start:
             delay = (self.last_playback_end["ts"] + (self.cfg.capture_skip_playback_ms / 1000.0)) - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
 
-        if prebuffer_frames is None:
+        if prebuffer_frames is None and not fast_start:
             # Require a small window of silence before we start yielding frames to gRPC.
             if self.last_playback_end.get("ts", 0):
                 skip_until = self.last_playback_end["ts"] + (self.cfg.capture_skip_playback_ms / 1000.0)
@@ -245,7 +307,7 @@ class CaptureStreamer:
             min_cap_ms = max(1, int(self.cfg.min_capture_ms))
             followup_deadline = start_ts + (self.cfg.followup_idle_ms / 1000.0)
             first_committed_speech_ms = -1
-            if self.prebuffer:
+            if self.prebuffer and not fast_start:
                 # Snapshot the prebuffer to avoid concurrent mutation.
                 for frame in list(self.prebuffer):
                     yield frame
@@ -328,6 +390,9 @@ class CaptureStreamer:
                     if self._barge_in_evt is not None and self._barge_in_evt.is_set():
                         self.log.info("barge-in during TTS stream; aborting turn_id=%s", turn_id)
                         break
+                    if self._wake_abort:
+                        self.log.info("wake word during TTS stream; aborting turn_id=%s", turn_id)
+                        break
                     await self._enqueue_playback_chunk(turn_id, chunk)
 
                 await self.bus.publish(
@@ -346,6 +411,17 @@ class CaptureStreamer:
         finally:
             barge_relay_task.cancel()
             await asyncio.gather(barge_relay_task, return_exceptions=True)
+            self._turn_cancel_evt = None
+            if self._wake_abort:
+                # The server stops reading this stream after a Cancel, so the next
+                # turn must not reuse it: give the Cancel a moment to leave, then
+                # drop the connection. run_turn() reconnects on demand.
+                self._wake_abort = False
+                try:
+                    await asyncio.sleep(0.05)
+                    await self.grpc.close()
+                except Exception as exc:
+                    self.log.warning("grpc close after wake abort failed: %r", exc)
             self.capturing_evt.clear()
             asyncio.get_running_loop().run_in_executor(None, self.vad.save_calibration)
 

@@ -5,7 +5,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import AsyncIterator, Optional, Tuple
+from typing import AsyncIterator, Callable, Optional, Sequence, Tuple
 
 import grpc
 from modules.speaker.protos import orchestrator_pb2 as pb
@@ -27,10 +27,43 @@ class OrchestratorGrpcConfig:
     connect_max_backoff_ms: int = 3000
     connect_max_attempts: int = 8
     connect_ready_timeout_ms: int = 4000
-    keepalive_time_ms: int = 5000
-    keepalive_timeout_ms: int = 3000
-    keepalive_permit_without_calls: bool = True
+    keepalive_time_ms: int = 310000
+    keepalive_timeout_ms: int = 10000
+    keepalive_permit_without_calls: bool = False
     stop_on_thinking: bool = True
+    # Metadata to send with the Converse call, computed at connect time: the
+    # device credential (x-device-credential) comes from here so a re-attested
+    # credential is picked up on every reconnect. May block (it can talk to the
+    # YubiKey and the orchestrator), so it is run off the event loop.
+    metadata_provider: Optional[Callable[[], Sequence[tuple[str, str]]]] = None
+
+
+# gRPC servers that set no keepalive options (the orchestrator sets none) count a
+# ping as abuse when it arrives less than this long after the previous one and
+# close the connection with GOAWAY too_many_pings after a few of them.
+SERVER_DEFAULT_MIN_PING_INTERVAL_MS = 300000
+
+
+def channel_options(cfg: OrchestratorGrpcConfig) -> list:
+    return [
+        ("grpc.keepalive_time_ms", int(cfg.keepalive_time_ms)),
+        ("grpc.keepalive_timeout_ms", int(cfg.keepalive_timeout_ms)),
+        ("grpc.keepalive_permit_without_calls", 1 if bool(cfg.keepalive_permit_without_calls) else 0),
+        ("grpc.http2.max_pings_without_data", 0),
+        ("grpc.http2.min_time_between_pings_ms", int(cfg.keepalive_time_ms)),
+        ("grpc.http2.min_ping_interval_without_data_ms", int(cfg.keepalive_time_ms)),
+    ]
+
+
+def keepalive_warning(cfg: OrchestratorGrpcConfig) -> str:
+    """Non-empty when the configured ping interval would be rejected by a default server."""
+    t = int(cfg.keepalive_time_ms)
+    if 0 < t < SERVER_DEFAULT_MIN_PING_INTERVAL_MS:
+        return (
+            f"grpc_keepalive_time_ms={t} is below {SERVER_DEFAULT_MIN_PING_INTERVAL_MS}: a server with "
+            "default gRPC ping limits will close the idle stream with GOAWAY too_many_pings"
+        )
+    return ""
 
 
 class OrchestratorGrpcClient:
@@ -90,16 +123,12 @@ class OrchestratorGrpcClient:
         max_delay_s = max(delay_s, float(self.cfg.connect_max_backoff_ms) / 1000.0)
         ready_timeout_s = max(0.5, float(self.cfg.connect_ready_timeout_ms) / 1000.0)
         last_exc: Exception | None = None
+        warning = keepalive_warning(self.cfg)
+        if warning:
+            self.log.warning(warning)
 
         for attempt in range(1, max_attempts + 1):
-            options = [
-                ("grpc.keepalive_time_ms", int(self.cfg.keepalive_time_ms)),
-                ("grpc.keepalive_timeout_ms", int(self.cfg.keepalive_timeout_ms)),
-                ("grpc.keepalive_permit_without_calls", 1 if bool(self.cfg.keepalive_permit_without_calls) else 0),
-                ("grpc.http2.max_pings_without_data", 0),
-                ("grpc.http2.min_time_between_pings_ms", int(self.cfg.keepalive_time_ms)),
-                ("grpc.http2.min_ping_interval_without_data_ms", int(self.cfg.keepalive_time_ms)),
-            ]
+            options = channel_options(self.cfg)
             self.channel = grpc.aio.insecure_channel(self.cfg.target, options=options)
             self.stub = pb_grpc.OrchestratorStub(self.channel)
             self.log.info("connect target=%s attempt=%s/%s", self.cfg.target, attempt, max_attempts)
@@ -133,7 +162,8 @@ class OrchestratorGrpcClient:
                     return
                 yield msg
 
-        stream = self.stub.Converse(req_iter())
+        metadata = await self._call_metadata()
+        stream = self.stub.Converse(req_iter(), metadata=metadata or None)
 
         async def rx_loop():
             try:
@@ -159,6 +189,23 @@ class OrchestratorGrpcClient:
 
         self._rx_task = asyncio.create_task(rx_loop(), name="grpc_rx")
         self._connected = True
+
+    async def _call_metadata(self) -> tuple[tuple[str, str], ...]:
+        """Per-call metadata from the provider, or none. A provider failure is
+        logged and the call goes out without the pair: the orchestrator decides
+        what a missing credential means (DEVICE_IDENTITY_REQUIRE)."""
+        provider = self.cfg.metadata_provider
+        if provider is None:
+            return ()
+        try:
+            pairs = await asyncio.to_thread(provider)
+        except Exception as exc:
+            self.log.warning("call metadata provider failed: %r", exc)
+            return ()
+        out = tuple((str(k).lower(), str(v)) for k, v in (pairs or ()) if k and v)
+        if out:
+            self.log.info("connect metadata keys=%s", ",".join(k for k, _ in out))
+        return out
 
     async def close(self):
         if self._closing:

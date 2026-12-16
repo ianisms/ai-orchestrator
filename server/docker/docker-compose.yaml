@@ -1,64 +1,12 @@
 services:
-  #   #   nofile:
-  #   #     soft: 1048576
-  #   #     hard: 1048576
-
-  #   # ulimits:
-  #   environment:
-  #     # NVIDIA settings
-  #     - NVIDIA_VISIBLE_DEVICES=all
-  #     - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-
-  #     # NGC / NIM settings
-  #     - NGC_API_KEY=${NGC_API_KEY}
-  #     - NIM_SERVED_MODEL_NAME=nemotron
-  #     - NIM_KVCACHE_PERCENT=0.70
-
-  #     # HF cache dirs
-  #     - HF_HOME=/opt/hf-cache
-  #     # - TRANSFORMERS_CACHE=/opt/hf-cache/transformers
-  #     - HF_HUB_CACHE=/opt/hf-cache/hub
-  #     - HF_MODULES_CACHE=/opt/hf-cache/modules
-
-  #     # (Optional) if anything respects XDG
-  #     - XDG_CACHE_HOME=/opt/xdg-cache
-
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/health/ready', timeout=3).read()\""]
-  #     interval: 10s
-  #     timeout: 3s
-  #     retries: 30
-  #     start_period: 5m
-
-  #   ports:
-  #     - "8000:8000"
-
-  #   volumes:
-  #     # NIM cache
-  #     - /ai/server/llm/.nim-cache:/opt/nim/.cache
-
-  #     # vLLM torch compile cache
-  #     - /ai/server/llm/ubuntu/.cache:/home/ubuntu/.cache
-
-  #     # HF cache
-  #     - /ai/server/llm/.hf-cache:/opt/hf-cache
-
-  #     # XDG cache
-  #     - /ai/server/llm/.xdg-cache:/opt/xdg-cache
-
-  # llm:
-  #   # image: nvcr.io/nim/nvidia/nemotron-3-nano:1.5
-  #   # image: nvcr.io/nim/nvidia/llama-3.1-nemotron-nano-8b-v1:latest
-  #   # image: nvcr.io/nim/meta/llama-3.1-8b-instruct:latest
-  #   container_name: llm
-  #   restart: unless-stopped
-
-  #   gpus: all
-  #   ipc: host
-  #   shm_size: "64g"
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:v0.55.1
     container_name: cadvisor
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
     privileged: true
     pid: host
@@ -83,6 +31,11 @@ services:
   dcgm-exporter:
     image: nvidia/dcgm-exporter:4.4.2-4.7.1-ubuntu22.04
     container_name: dcgm-exporter
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
 
     ports:
@@ -96,6 +49,11 @@ services:
   grafana:
     image: grafana/grafana:10.4.2
     container_name: grafana
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
     user: "0"
 
@@ -114,8 +72,14 @@ services:
       - loki
 
   llm:
-    image: vllm/vllm-openai:glm5 # vllm/vllm-openai:nightly # nvcr.io/nvidia/vllm:26.01-py3
+    # Pinned: no floating tags.
+    image: vllm/vllm-openai:v0.35.0
     container_name: llm
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
 
     gpus: all
@@ -146,41 +110,57 @@ services:
       - /ai/server/llm/local-models:/ai/server/llm/local-models:ro
       - /ai/server/llm/moe-configs:/opt/vllm-tuned-configs:ro
       - /ai/server/llm/chat-templates:/ai/server/llm/chat-templates:ro
+      - /ai/server/docker/llm-health:/opt/llm-health:ro
+    # Qwen3.6-35B-A3B-FP8 with thinking off: 66/72 on the local 48-tool voice benchmark at ~0.1 s
+    # to the tool call (Nemotron-Cascade-2 with thinking on: 53-57/72 at ~0.8 s).
     command:
       [
-        "/ai/server/llm/local-models/qwen3-30b-a3b", #"zai-org/GLM-4.7-Flash", #"Qwen/Qwen3-30B-A3B-Instruct-2507", #"openai/gpt-oss-120b", #"Qwen3-30B-A3B-Instruct-2507-FP8",
+        "Qwen/Qwen3.6-35B-A3B-FP8",
+        "--revision", "c653bba46dfa06e9658dcc0b0dc87fe4685f14a2",
         "--host", "0.0.0.0",
         "--port", "8000",
-        "--dtype", "bfloat16",
         "--max-model-len", "32768",
-        "--gpu-memory-utilization", "0.85",
-        "--kv-cache-dtype", "auto",
+        # Budget for the whole vLLM process as a share of the card (0.50 x 95 GiB = 47.5 GiB).
+        # The model and graphs take about 36 GiB; the rest (about 11.7 GiB, 14 full 32k-token
+        # requests) is KV cache. At 0.85 the cache was 44.9 GiB for one user.
+        "--gpu-memory-utilization", "0.50",
         "--enable-auto-tool-choice",
-        # "--enable-reasoning",
-        "--reasoning-parser", "qwen3", #"glm45", #"openai_gptoss",
-        "--tool-call-parser", "qwen3_xml", #"qwen3_json", #"glm47", #"glm45", #"openai",
-        "--trust-remote-code",
-        "--disable-log-requests",
-        "--disable-log-stats",
+        "--reasoning-parser", "qwen3",
+        "--tool-call-parser", "qwen3_coder",
+        "--language-model-only",
+        # Without this vLLM asks for 1024 sequences and the model's state cache only has 512 blocks.
+        "--max-num-seqs", "32",
+        # The orchestrator sends no per-request template options, so thinking is turned off here.
+        "--default-chat-template-kwargs", "{\"enable_thinking\": false}",
+        # No --disable-log-stats: /metrics then carries the engine series (time to first token,
+        # prefix cache hits, KV cache usage) that Prometheus and the Grafana panels expect.
         "--enable-chunked-prefill",
         "--enable-prefix-caching",
-        # "--chat-template", "/ai/server/llm/chat-templates/qwen3_tools.jinja",
-        # "--chat-template-content-format", "string",
-        # "--speculative-config.method", "mtp",
-        # "--speculative-config.num_speculative_tokens", "1",
-        "--async-scheduling"
+        "--async-scheduling",
+        "--performance-mode", "interactivity"
       ]
 
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/models', timeout=3).read()\""]
+      # After a start: /health_generate (the engine can run a forward pass) plus one warm-up
+      # prompt, so the first "healthy" means ready and warm. Then /health every interval.
+      # See llm-health/healthcheck.py.
+      test: ["CMD", "python3", "/opt/llm-health/healthcheck.py"]
       interval: 10s
-      timeout: 3s
+      # Covers the probe (up to 6s) plus the two warm-up requests (up to 10s each).
+      timeout: 30s
       retries: 30
       start_period: 5m
+      # Probe every 2s until the first success, so the warm-up runs right after the API is up.
+      start_interval: 2s
 
   loki:
     image: grafana/loki:2.9.6
     container_name: loki
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
     user: "0"
 
@@ -197,6 +177,11 @@ services:
   node-exporter:
     image: prom/node-exporter:v1.7.0
     container_name: node-exporter
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
 
     ports:
@@ -217,6 +202,11 @@ services:
       context: /ai/server/modules/orchestrator/docker
       dockerfile: Dockerfile.orchestrator
     container_name: orchestrator
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
 
     network_mode: host
@@ -228,7 +218,6 @@ services:
 
     environment:
       - ORCH_CONFIG_PATH=/ai/server/config/config.yaml
-      - ENABLE_STORED_HISTORY=${ENABLE_STORED_HISTORY:-false}
       - LLM_PROMPT_PATH=/ai/server/config/prompt.md
       - STT_GRPC_TARGET=127.0.0.1:50051
       - LLM_BASE_URL=http://127.0.0.1:8000
@@ -269,6 +258,11 @@ services:
   prometheus:
     image: prom/prometheus:v2.52.0
     container_name: prometheus
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
     user: "0"
 
@@ -286,22 +280,29 @@ services:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
 
-  promtail:
-    image: grafana/promtail:3.6.3
-    container_name: promtail
+  alloy:
+    # Ships container logs to Loki. Replaces Promtail, which reached end of life on 2026-03-02.
+    # alloy-config.alloy is the output of `alloy convert --source-format=promtail` on promtail-config.yaml.
+    image: grafana/alloy:v1.22.1
+    container_name: alloy
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     user: "0"
 
-    environment:
-      - DOCKER_API_VERSION=1.44
-
     command:
-      - "-config.file=/etc/promtail/config.yaml"
+      - "run"
+      - "/etc/alloy/config.alloy"
+      - "--storage.path=/var/lib/alloy/data"
 
     volumes:
-      - "/ai/server/docker/promtail-config.yaml:/etc/promtail/config.yaml:ro"
-      - "/var/run/docker.sock:/var/run/docker.sock"
-      - "/var/lib/docker/containers:/var/lib/docker/containers:ro"
+      - "/ai/server/docker/alloy-config.alloy:/etc/alloy/config.alloy:ro"
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+      # Read positions are kept here so a recreated container does not re-read old logs.
+      - "/ai/server/alloy:/var/lib/alloy/data"
 
     depends_on:
       - loki
@@ -309,6 +310,11 @@ services:
   stt:
     image: nvcr.io/nim/nvidia/parakeet-0-6b-ctc-en-us:3.1.0
     container_name: stt
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
 
     runtime: nvidia
@@ -347,6 +353,11 @@ services:
       context: "/ai/server/tools_server"
       dockerfile: "Dockerfile.tools"
     container_name: tools
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
 
     network_mode: host
@@ -382,6 +393,11 @@ services:
       context: "/ai/server/tts/docker"
       dockerfile: "Dockerfile.server.tts"
     container_name: tts
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     restart: unless-stopped
 
     gpus: all
@@ -395,15 +411,8 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       - TTS_ABBREV_FILE=/app/config/abbrev.yaml
       - PYTHONPATH=/app
-      - TTS_TARGET_PEAK=0.50
-      - TTS_HIGHPASS_HZ=40
-      - TTS_MAX_GAIN=3.2
-      - TTS_FADE_MS=20
-      - TTS_TAIL_MS=80
-      - TTS_GATE_DB=-60
-      - TTS_GATE_RATIO=1.2
-      - TTS_GATE_ATTACK_MS=4
-      - TTS_GATE_RELEASE_MS=700
+      # Audio tuning (TTS_GATE_*, TTS_TARGET_PEAK, ...) is read from /ai/server/config/config.yaml
+      # and /ai/server/tts/config/config.yaml. A TTS_* variable set here overrides both files.
       - TTS_LOG_LEVEL=DEBUG
       # - TTS_TARGET_PEAK=0.48          # Lower from 0.56 → softer, less peaky (more breathy/intimate)
       # - TTS_HIGHPASS_HZ=35            # Lower from 45 → keep more low-end warmth/rumble (Assistant has depth)

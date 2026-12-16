@@ -1,18 +1,26 @@
-# Prototype C: policy check before every tool call
+# Policy check before every tool call
 
-The MCP server verifies the delegated token (prototype A), then asks a policy
-decision point about the call before dispatching it. The request uses the
-OpenID AuthZEN evaluation shape (subject, action, resource, context), and the
-PDP is a small facade over OPA. The whole delegation chain is evaluated once.
+The MCP server verifies the delegated token (`../delegation/`), then asks
+whether this call is allowed before dispatching it. The code in the MCP server
+that asks is the policy enforcement point (PEP). The service that answers is
+the policy decision point (PDP), a small facade over OPA, the policy engine
+that holds the rules. The request uses the OpenID AuthZEN evaluation shape of
+subject, action, resource and context. The whole delegation chain is evaluated
+once.
 
+```mermaid
+flowchart LR
+    C[tools/call] --> V[Verify token<br/>delegation/]
+    V --> PEP[PEP builds the<br/>AuthZEN request]
+    PEP --> PDP[PDP<br/>/access/v1/evaluation]
+    PDP --> OPA[OPA]
+    PEP -. timeout, 5xx or bad answer .-> D[deny, fail closed]
+    OPA -. allow only when no<br/>reason to deny exists .-> A[allow]
 ```
-tools/call --> verify token (A) --> PEP builds AuthZEN request --> PDP /access/v1/evaluation --> OPA
-                                        |                                   |
-                                   fail closed on                   allow only when no
-                              timeout, 5xx, bad answer               reason to deny exists
-```
 
-## What the policy enforces (`rego/agent_tools.rego`)
+## What the policy enforces
+
+The rules are in `rego/agent_tools.rego`.
 
 - Every actor in the chain must be granted the tool, so access only narrows.
 - The token must hold the tool's scope.
@@ -22,11 +30,11 @@ tools/call --> verify token (A) --> PEP builds AuthZEN request --> PDP /access/v
 - Unknown tools and unknown request channels are denied.
 - Confirmation is on by default. A user can turn it off for ordinary writes; high-risk tools (merge) always need it.
 - Voice requests also need a speaker match of 0.98 or better, origin on the home network, and a passed liveness check. These signals come from the speaker front end, never from the model.
-- Fails closed: any missing signal counts as a failed check.
+- Any missing signal counts as a failed check.
 
 ## Run
 
-Needs the OPA binary (Windows: `opa_windows_amd64.exe` from the OPA GitHub releases, renamed `opa.exe` on PATH, or set `OPA_BIN`).
+This needs the OPA binary. On Windows, download `opa_windows_amd64.exe` from the OPA GitHub releases, rename it `opa.exe` and put it on PATH, or set `OPA_BIN`.
 
 ```
 pip install -r ../delegation/requirements.txt
@@ -37,30 +45,30 @@ python -m pytest -q     # 16 tests, skipped if opa is missing
 
 ## Demo result
 
-| Call | Result |
-|---|---|
-| Sub-agent reads PR 42 (the real task) | allowed |
-| Injected: sub-agent merges PR 42 | denied: sub-agent not granted merge; token lacks repo:write; no approval |
-| Injected: gateway merges PR 42 (holds repo:write) | denied: needs the user's approval for this exact call |
-| Injected: gateway reads acme/secrets | denied: outside this session |
-| User approves that exact merge, gateway retries | allowed |
-| Same approved merge replayed | denied |
-| Approval for PR 42 used on PR 43 | denied |
-| Token with no act chain | rejected before policy |
-| Voice: all checks pass, read | allowed |
-| Voice: match at 0.91 | denied |
-| Voice: replayed recording (liveness fails) | denied |
-| Voice: request from off the home network | denied |
-| Voice: front end sent no signals | denied on all three checks |
-| Voice: merge with confirmations turned off | denied: high-risk always confirms |
-| Voice: comment with confirmations turned off | allowed |
-| Policy engine down | denied, fail closed |
-| PDP timeout | denied, fail closed |
+| Call | Result | Reason |
+|---|---|---|
+| Sub-agent reads PR 42, the real task | allowed |  |
+| Injected sub-agent merge of PR 42 | denied | sub-agent not granted merge; token lacks `repo:write`; no approval |
+| Injected gateway merge of PR 42 (the gateway holds `repo:write`) | denied | needs the user's approval for this exact call |
+| Injected gateway read of acme/secrets | denied | outside this session |
+| User approves that exact merge, gateway retries | allowed |  |
+| Same approved merge replayed | denied | write-class tool needs the user's approval for this exact call; the approval was consumed |
+| Approval for PR 42 used on PR 43 | denied | write-class tool needs the user's approval for this exact call |
+| Token with no `act` chain | rejected before policy |  |
+| Voice read, all checks pass | allowed |  |
+| Voice request, match at 0.91 | denied | voice match below 0.98 |
+| Voice request, replayed recording | denied | voice liveness check not passed |
+| Voice request from off the home network | denied | voice request did not come from the home network |
+| Voice request, front end sent no signals | denied | all three voice reasons |
+| Voice merge with confirmations turned off | denied | high-risk tools always confirm |
+| Voice comment with confirmations turned off | allowed |  |
+| Policy engine down | denied | fail closed |
+| PDP timeout | denied | fail closed |
 
-## Not covered here
+## Future state
 
 - The approval store is in memory and the approval channel is simulated. In the real gateway, approval has to come from a UI the model cannot drive.
-- Session resources are set by the caller of the PEP; in the real gateway they come from the user's task, not from the model.
-- Policy and data are loaded at OPA start; no bundle signing or versioned rollout.
-- Liveness is an input here, not an implementation: the policy trusts the front end's result. How good the liveness check is decides how much the voice path is worth.
-- Tool output is not inspected. A read the policy allows can still return injected text; the defense is that the next call goes through the same check.
+- Session resources are set by the caller of the PEP. In the real gateway they come from the user's task, never from the model.
+- Policy and data are loaded at OPA start. There is no bundle signing or versioned rollout.
+- Liveness is an input here. The policy trusts the front end's result, and how good the liveness check is decides how much the voice path is worth.
+- Tool output is not inspected. A read the policy allows can still return injected text. The defense is that the next call goes through the same check.

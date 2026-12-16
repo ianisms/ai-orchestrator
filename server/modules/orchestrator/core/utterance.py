@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
@@ -39,6 +40,7 @@ from tools.registry import list_tools, parse_tool_args
 from orchestrator.tools.mcp_client import get_tools_client
 from .turn import CancelToken, new_turn_id
 from .types import SendEvent
+from .voice_enrollment import EnrollmentError, VoiceEnrollmentService
 from .voice_gate import READ, GateConfig, TurnSignals, audit_fields, classify, decide
 
 _LOCAL_SEARCH_TOOL_NAMES = ("local_places_search",)
@@ -205,6 +207,14 @@ def _tool_calls_from_content(content: str, allowed_tools: set[str]) -> list[dict
                 params = payload
 
     if not name:
+        # A no-argument call is sometimes written as the tool name and nothing else
+        # (seen on voice turns: "homeassistant__media_player_HassMediaNext"). The whole
+        # reply must equal one known tool name; anything longer is treated as speech.
+        name = _resolve_allowed_name(stripped) or None
+        if name:
+            _PARSE_LOG.debug("bare tool name parsed as a call: %s", name)
+
+    if not name:
         try:
             payload = json.loads(stripped)
         except Exception:
@@ -252,6 +262,15 @@ def _tool_calls_from_content(content: str, allowed_tools: set[str]) -> list[dict
         args = "{}"
 
     return [{"id": "", "type": "function", "function": {"name": name, "arguments": args}}]
+
+
+def _looks_like_tool_syntax(text: str) -> bool:
+    """True when a reply is an unparsed tool call rather than something to speak."""
+    stripped = (text or "").strip()
+    if stripped.startswith(("{", "[{", "<tool_call", "<function=")):
+        return True
+    lowered = stripped.lower()
+    return "<tool_call" in lowered or "</tool_call" in lowered or "<function=" in lowered
 
 
 def _truncate_text(value: str, max_chars: int) -> str:
@@ -555,6 +574,25 @@ class UtteranceRunner:
         self._peer_host = peer_host or ""  # from the gRPC peer, never from client metadata
         self._history = history
         self._last_used_tools: set[str] = set()
+        # Device identity for this stream (security/SESSION_BINDING.md): set by the
+        # server from the verified x-device-credential, never from client-asserted
+        # metadata. expires_at bounds device_verified on later turns.
+        self._device_id = ""
+        self._device_jkt = ""
+        self._device_exp: float = 0.0
+        self._enrollment: Optional[VoiceEnrollmentService] = None
+
+    def set_device(self, device_id: str, device_jkt: str, expires_at: float) -> None:
+        """The verified device on this stream. Called once at connect by the server."""
+        self._device_id = str(device_id or "")
+        self._device_jkt = str(device_jkt or "")
+        self._device_exp = float(expires_at or 0.0)
+
+    def set_enrollment(self, service: Optional[VoiceEnrollmentService]) -> None:
+        self._enrollment = service
+
+    def _device_verified(self) -> bool:
+        return bool(self._device_jkt) and self._device_exp > time.time()
 
     def _gate_config(self) -> Optional[GateConfig]:
         mode = str(settings.VOICE_GATE_MODE or "monitor").strip().lower()
@@ -567,6 +605,7 @@ class UtteranceRunner:
             settings.VOICE_GATE_TOOL_RISK,
             settings.VOICE_GATE_DEFAULT_RISK,
             settings.VOICE_GATE_READ_ACTIONS,
+            require_device=bool(getattr(settings, "VOICE_GATE_REQUIRE_DEVICE", False)),
         )
 
     async def _gather_turn_signals(
@@ -581,7 +620,13 @@ class UtteranceRunner:
         and the identify tool is hidden from the model's tool list.
         Liveness and approvals stay at their failing defaults until those flows exist.
         """
-        sig = TurnSignals(channel="voice" if audio_ref is not None else "text", peer_host=self._peer_host)
+        sig = TurnSignals(
+            channel="voice" if audio_ref is not None else "text",
+            peer_host=self._peer_host,
+            device_id=self._device_id,
+            device_jkt=self._device_jkt,
+            device_verified=self._device_verified(),
+        )
         if audio_ref is None or tools_client is None:
             return sig
         sid, aid = audio_ref
@@ -600,6 +645,9 @@ class UtteranceRunner:
                 if pid and isinstance(score, (int, float)) and not isinstance(score, bool):
                     sig.profile_id = pid
                     sig.score = float(score)
+                    own = data.get("threshold")  # the person's own threshold from enrollment, or null
+                    if isinstance(own, (int, float)) and not isinstance(own, bool):
+                        sig.profile_threshold = float(own)
         except Exception as exc:
             self._log("warning", "voice gate identify failed", turn_id=turn_id, error=repr(exc))
         return sig
@@ -1232,11 +1280,16 @@ class UtteranceRunner:
         messages = self._history.build_messages(text_for_llm)
         if audio_ref is not None:
             sid, aid = audio_ref
-            ref_msg = {"role": "system", "content": f"[AUDIO_REF session_id={sid} audio_id={aid}]"}
+            ref_text = f"[AUDIO_REF session_id={sid} audio_id={aid}]"
+            # The reference rides on this turn's user message: some chat templates (Qwen)
+            # reject a system message that is not the first message. build_messages() returns
+            # a fresh list, so stored history never contains it.
             if messages and messages[-1].get("role") == "user":
-                messages.insert(-1, ref_msg)
+                last = dict(messages[-1])
+                last["content"] = f"{ref_text}\n{last.get('content') or ''}"
+                messages[-1] = last
             else:
-                messages.append(ref_msg)
+                messages.append({"role": "user", "content": ref_text})
         self._log(
             "info",
             "LLM request start",
@@ -1370,6 +1423,7 @@ class UtteranceRunner:
         used_tool_names: set[str] = set()
         local_places_raw_output = ""
         had_any_tool_calls = False
+        direct_answer = ""
         parallelism = max(1, int(settings.ORCH_TOOL_PARALLELISM))
         tools_client = get_tools_client()
         sem = asyncio.Semaphore(parallelism)
@@ -1408,25 +1462,6 @@ class UtteranceRunner:
                 self._log("warning", "voice gate error", turn_id=turn_id, tool=tool_name, error=repr(exc))
                 return "voice gate error" if gate_cfg.mode == "enforce" else ""
 
-        _HA_RETRY_TOOLS = {"homeassistant__HassTurnOn", "homeassistant__HassTurnOff"}
-        _HA_LOCK_SUFFIX = " Lock"
-
-        _HA_NON_LOCK_CLASSES = {"light", "switch", "outlet"}
-
-        def _ha_should_retry_with_lock(tool_name: str, args: dict, result: str) -> bool:
-            if tool_name not in _HA_RETRY_TOOLS:
-                return False
-            device_name = str(args.get("name") or "")
-            if not device_name or device_name.endswith(_HA_LOCK_SUFFIX):
-                return False
-            dc = args.get("device_classes")
-            if isinstance(dc, list) and any(c in _HA_NON_LOCK_CLASSES for c in dc):
-                return False
-            if not result:
-                return False
-            lower = result.lower()
-            return "error" in lower or "no match" in lower or "not found" in lower or "failed" in lower
-
         async def _execute_tool_call(idx: int, call: dict[str, object]) -> tuple[int, dict[str, str], str, str]:
             tool_id = call.get("id") or ""
             fn = call.get("function") if isinstance(call.get("function"), dict) else {}
@@ -1458,16 +1493,6 @@ class UtteranceRunner:
                             tool=name,
                             chars=len(result or ""),
                         )
-                        if _ha_should_retry_with_lock(name, args, result):
-                            retry_args = dict(args)
-                            retry_args["name"] = str(args["name"]) + _HA_LOCK_SUFFIX
-                            self._log("info", "HA retry with Lock suffix", turn_id=turn_id, tool=name, name=retry_args["name"])
-                            # The retry targets a lock, so it gets its own gate decision.
-                            retry_blocked = await _gate(name, retry_args)
-                            if retry_blocked:
-                                result = f"Tool not run (voice gate): {retry_blocked}."
-                            else:
-                                result = await tools_client.call_tool(name, retry_args)
                     except Exception as exc:
                         result = f"Tool error: {exc!r}"
             observe_tool_call_seconds(time.monotonic() - start_call)
@@ -1499,7 +1524,9 @@ class UtteranceRunner:
                     if not had_any_tool_calls:
                         # LLM chose not to use any tools — return direct response
                         return content.strip() if isinstance(content, str) else "", []
-                    # LLM finished tool use; fall through to synthesis
+                    # LLM finished tool use. This reply was written with the tool results in
+                    # context, so it can be the spoken answer (see ORCH_TOOL_DIRECT_ANSWER).
+                    direct_answer = content.strip() if isinstance(content, str) else ""
                     break
 
                 had_any_tool_calls = True
@@ -1511,8 +1538,32 @@ class UtteranceRunner:
                 except Exception:
                     pass
 
-                messages.append({"role": "assistant", "content": content})
-                storable_tool_msgs.append({"role": "assistant", "content": content})
+                # Hand the calls back to the model as real tool calls with ids, not as the JSON
+                # text they were parsed from. With text-form tool turns in its context the model
+                # copies that form (54 to 57 of 72 replies came back as JSON text, some with an
+                # invented result, measured 2026-12-14); with structured turns it scored 69/72.
+                structured_calls: list[dict[str, object]] = []
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    call_name = fn.get("name") if isinstance(fn.get("name"), str) else ""
+                    if not call_name:
+                        continue
+                    if not call.get("id"):
+                        call["id"] = f"call_{uuid.uuid4().hex[:12]}"
+                    call_args = fn.get("arguments") if isinstance(fn.get("arguments"), str) else ""
+                    structured_calls.append({
+                        "id": call["id"],
+                        "type": "function",
+                        "function": {"name": call_name, "arguments": call_args.strip() or "{}"},
+                    })
+                if structured_calls:
+                    assistant_msg: dict[str, object] = {"role": "assistant", "content": "", "tool_calls": structured_calls}
+                else:
+                    assistant_msg = {"role": "assistant", "content": content}
+                messages.append(assistant_msg)
+                storable_tool_msgs.append(dict(assistant_msg))
 
                 tasks = []
                 for idx, call in enumerate(tool_calls):
@@ -1551,32 +1602,43 @@ class UtteranceRunner:
             return "", storable_tool_msgs
 
         self._last_used_tools = set(used_tool_names)
+        local_places_used = any(name in _LOCAL_SEARCH_TOOL_NAMES for name in used_tool_names)
+
+        # Two-call tool turn: the reply the model wrote after seeing the tool results is the
+        # answer. The separate synthesis call below stays as the fallback for local place
+        # results (which need the street/town format check), for an empty or tool-syntax
+        # reply, and for turns that used up every tool round.
+        if (
+            direct_answer
+            and bool(settings.ORCH_TOOL_DIRECT_ANSWER)
+            and not local_places_used
+            and not _looks_like_tool_syntax(direct_answer)
+        ):
+            self._log("info", "post-tool direct answer", turn_id=turn_id, chars=len(direct_answer))
+            return direct_answer, storable_tool_msgs
+
         tool_output_text = "\n".join(tool_outputs).strip()
         if max_tool_summary_chars > 0:
             tool_output_text = _truncate_text(tool_output_text, max_tool_summary_chars)
         if tool_output_text:
-            local_places_used = any(name in _LOCAL_SEARCH_TOOL_NAMES for name in used_tool_names)
             self._log("debug", "tool output collected", turn_id=turn_id, chars=len(tool_output_text))
-            messages.append({
-                "role": "system",
-                "content": (
-                    "For this response only, ignore all style and persona guidance. "
-                    "Use the tool output as the only source of truth. "
-                    "Answer plainly and include the tool facts."
-                ),
-            })
+            # These instructions ride in the user message: some chat templates (Qwen) reject
+            # a system message that is not the first message.
+            instructions = (
+                "For this response only, ignore all style and persona guidance. "
+                "Use the tool output as the only source of truth. "
+                "Answer plainly and include the tool facts."
+            )
             if local_places_used:
-                messages.append({
-                    "role": "system",
-                    "content": (
-                        "For local place results, include each recommended place in this format: "
-                        "'<place name> on <street name> in <city name>'. "
-                        "Do not omit street name or city."
-                    ),
-                })
+                instructions += (
+                    "\nFor local place results, include each recommended place in this format: "
+                    "'<place name> on <street name> in <city name>'. "
+                    "Do not omit street name or city."
+                )
             messages.append({
                 "role": "user",
                 "content": (
+                    f"{instructions}\n\n"
                     "Normalized tool output:\n"
                     f"{tool_output_text}\n\n"
                     "Answer the user using this."
@@ -1608,6 +1670,69 @@ class UtteranceRunner:
             return content2.strip(), storable_tool_msgs
         return tool_output_text, storable_tool_msgs
 
+    async def _enrollment_turn(
+        self,
+        text: str,
+        audio_ref: Optional[tuple[str, str]],
+        turn_id: str,
+    ) -> Optional[str]:
+        """If an enrollment session is open for this stream's device, consume the
+        turn as a sample and return what to say. None means: not enrolling.
+
+        The session is matched by the device identity the server verified on
+        the stream. With no device identity the turn is never an enrollment
+        turn, unless VOICE_ENROLLMENT_ALLOW_UNBOUND_DEVICE (development only)
+        lets a session opened for device "unbound" match any stream.
+        """
+        svc = self._enrollment
+        if svc is None:
+            return None
+        device_id, device_jkt = self._device_id, self._device_jkt
+        if not (device_id and self._device_verified()):
+            if not bool(getattr(settings, "VOICE_ENROLLMENT_ALLOW_UNBOUND_DEVICE", False)):
+                return None
+            device_id, device_jkt = "unbound", ""
+        try:
+            session = await asyncio.get_running_loop().run_in_executor(None, svc.open_for_device, device_id, device_jkt)
+        except Exception as exc:
+            self._log("warning", "enrollment lookup failed", turn_id=turn_id, error=repr(exc))
+            return None
+        if session is None:
+            return None
+        if audio_ref is None:
+            return "Voice enrollment needs the speaker's microphone. Please say the sentence out loud."
+        embedding, quality, error = None, None, ""
+        tools_client = get_tools_client()
+        if tools_client is None:
+            error = "tools unavailable"
+        else:
+            sid, aid = audio_ref
+            try:
+                raw = await asyncio.wait_for(
+                    tools_client.call_tool(str(settings.VOICE_ENROLLMENT_SAMPLE_TOOL), {"session_id": sid, "audio_id": aid}),
+                    timeout=max(1.0, float(settings.ORCH_TOOL_TIMEOUT_S)),
+                )
+                data = json.loads(raw) if raw else {}
+                if isinstance(data, dict):
+                    embedding = data.get("embedding")
+                    quality = data.get("quality")
+                    error = str(data.get("error") or "")
+            except Exception as exc:
+                error = f"sample failed: {exc!r}"
+        try:
+            session, say, accepted = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: svc.add_sample(session.session_id, device_id=device_id, device_jkt=device_jkt,
+                                       transcript=text, embedding=embedding, quality=quality, error=error),
+            )
+        except EnrollmentError as exc:
+            self._log("warning", "enrollment sample refused", turn_id=turn_id, reason=str(exc))
+            return "That enrollment session is no longer open."
+        self._log("info", "enrollment turn", turn_id=turn_id, session_id=session.session_id,
+                  profile_id=session.profile_id, accepted=accepted, status=session.status,
+                  samples=len(session.samples), device_id=device_id)
+        return say
+
     async def _think_and_speak(
         self,
         text: str,
@@ -1624,6 +1749,17 @@ class UtteranceRunner:
         if not turn_id:
             turn_id = new_turn_id()
             await send("state", {"phase": "THINKING", "turn_id": turn_id})
+
+        enrollment_reply = await self._enrollment_turn(text, audio_ref, turn_id)
+        if enrollment_reply is not None:
+            # An admin-run enrollment session owns this device: the turn is a sample,
+            # not a conversation. No model, no tools, no history.
+            await send("reply", {"turn_id": turn_id, "text": enrollment_reply, "is_final": True})
+            if no_tts:
+                await send("state", {"phase": "IDLE", "turn_id": turn_id})
+                return
+            await self._speak(turn_id, enrollment_reply, send, cancel)
+            return
 
         self._last_used_tools = set()
         speak_text = ""

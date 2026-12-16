@@ -1,11 +1,11 @@
 # XVF3800 New Board Setup Gameplan
 
 **Date:** January 15, 2026
-**Status:** Pi software ready ✅ — Waiting for new XVF3800 board
+**Status:** Pi software ready. Waiting for the new XVF3800 board.
 
 ---
 
-## 🎯 Goal
+## Goal
 
 Make the Raspberry Pi CM5 (Geekworm X1500) capture audio from the Seeed ReSpeaker XVF3800 via I2S.
 
@@ -16,22 +16,22 @@ Make the Raspberry Pi CM5 (Geekworm X1500) capture audio from the Seeed ReSpeake
 
 ---
 
-## ✅ Pi Software Status (COMPLETE)
+## Pi software status (complete)
 
 | Component | Status | Details |
 |-----------|--------|---------|
-| Device Tree Overlay | ✅ Installed | `/boot/firmware/overlays/xvf3800-i2s-capture.dtbo` |
-| config.txt | ✅ Updated | `dtoverlay=xvf3800-i2s-capture` |
-| ALSA Card | ✅ Visible | `card 0: XVF3800I2SCaptu [XVF3800-I2S-Capture]` |
-| GPIO Mux | ✅ Configured | GPIO 18-21 → `alt4 (i2s1)` |
-| rp1_i2s0 | ✅ Disabled | Prevents pin conflict |
-| rp1_i2s1 | ✅ Enabled | Using GPIO 18-21 |
+| Device Tree Overlay | Installed | `/boot/firmware/overlays/xvf3800-i2s-capture.dtbo` |
+| config.txt | Updated | `dtoverlay=xvf3800-i2s-capture` |
+| ALSA Card | Visible | `card 0: XVF3800I2SCaptu [XVF3800-I2S-Capture]` |
+| GPIO Mux | Configured | GPIO 18-21 → `alt4 (i2s1)` |
+| rp1_i2s0 | Disabled | Prevents pin conflict |
+| rp1_i2s1 | Enabled | Using GPIO 18-21 |
 
 **No additional Pi software setup needed.**
 
 ---
 
-## 📌 Complete XVF3800 I2S Pinout (from Seeed Wiki)
+## Complete XVF3800 I2S pinout (from Seeed Wiki)
 
 ### I2S Header Pins (for audio)
 
@@ -42,7 +42,7 @@ Make the Raspberry Pi CM5 (Geekworm X1500) capture audio from the Seeed ReSpeake
 | **X0D37** | BCLK (Bit Clock) | XVF → Pi | Pi GPIO18 (Pin 12) |
 | **X0D38** | LRCLK/FS (Frame Sync) | XVF → Pi | Pi GPIO19 (Pin 35) |
 | **X1D00** | DOUT (Audio Out) | XVF → Pi | Pi GPIO20 (Pin 38) |
-| **X1D01** | DIN (Audio In) | Pi → XVF | Pi GPIO21 (Pin 40) — *optional* |
+| **X1D01** | DIN (Audio In) | Pi → XVF | Pi GPIO21 (Pin 40) - *optional* |
 
 ### GPIO Pins (optional control)
 
@@ -66,19 +66,16 @@ Make the Raspberry Pi CM5 (Geekworm X1500) capture audio from the Seeed ReSpeake
 
 ---
 
-## 🔌 Required Wiring (Minimum for Audio Capture)
+## Required wiring (minimum for audio capture)
 
-```
-XVF3800                           Raspberry Pi CM5
-┌──────────┐                      ┌──────────────────────┐
-│  5V      │◄───── 🔴 Red ───────►│ Pin 2 or 4 (5V)      │
-│  GND     │◄───── ⚫ Black ──────►│ Pin 6 (GND)          │
-│  X0D37   │────── 🟡 Yellow ────►│ Pin 12 (GPIO18 BCLK) │
-│  X0D38   │────── 🟢 Green ─────►│ Pin 35 (GPIO19 LRCLK)│
-│  X1D00   │────── 🔵 Blue ──────►│ Pin 38 (GPIO20 DOUT) │
-│  X1D01   │◄───── 🟣 Purple ─────│ Pin 40 (GPIO21 DIN)  │ *optional*
-└──────────┘                      └──────────────────────┘
-```
+| Wire | XVF3800 | Raspberry Pi CM5 | Signal |
+|---|---|---|---|
+| 🔴 Red | 5V | Pin 2 or 4 (5V) | power |
+| ⚫ Black | GND | Pin 6 (GND) | ground |
+| 🟡 Yellow | X0D37 | Pin 12 (GPIO18) | BCLK, Pi to XVF |
+| 🟢 Green | X0D38 | Pin 35 (GPIO19) | LRCLK, Pi to XVF |
+| 🔵 Blue | X1D00 | Pin 38 (GPIO20) | DOUT, XVF to Pi |
+| 🟣 Purple | X1D01 | Pin 40 (GPIO21) | DIN, Pi to XVF, optional |
 
 ### Pi 40-Pin Header Reference
 
@@ -130,11 +127,11 @@ XVF3800                           Raspberry Pi CM5
 
 ---
 
-## 🔧 Step-by-Step Setup for New Board
+## Step-by-step setup for the new board
 
-### Step 1: Flash Firmware (on PC first)
+### Flash the firmware on a PC first
 
-⚠️ **Flash BEFORE connecting to Pi** — USB DFU doesn't work after I2S firmware is loaded.
+**Flash before connecting to the Pi.** USB DFU does not work after the I2S firmware is loaded.
 
 1. Download firmware from [ReSpeaker XVF3800 GitHub](https://github.com/respeaker/reSpeaker_XVF3800_USB_4MIC_ARRAY)
 2. Connect XVF3800 to PC via USB-C (use the XMOS port near 3.5mm jack)
@@ -150,21 +147,21 @@ dfu-util -R -e -a 1 -D respeaker_xvf3800_i2s_master_dfu_firmware_v1.0.x_48k.bin
 
 4. Verify: Red LED should flash during DFU, then board restarts
 
-### Step 2: Wire to Pi
+### Wire it to the Pi
 
 1. **Disconnect Pi power**
 2. Wire as shown above (5 wires minimum: 5V, GND, BCLK, LRCLK, DOUT)
 3. Double-check connections before powering on
 
-### Step 3: Power On & Verify
+### Power on and verify
 
 1. Power on Pi (USB-C or barrel jack to X1500)
 2. XVF3800 should power from Pi's 5V header
 3. Check XVF3800 LEDs:
-   - ✅ **LEDs stay on/breathing** = Board is running
-   - ❌ **LEDs flash once then off** = Power issue (see troubleshooting)
+   - **LEDs stay on/breathing** = Board is running
+   - **LEDs flash once then off** = Power issue (see troubleshooting)
 
-### Step 4: Validate Audio Capture
+### Validate audio capture
 
 ```bash
 # Run validation script
@@ -179,7 +176,7 @@ hexdump -C /tmp/test.wav | head -n 30
 
 ---
 
-## 🩺 Troubleshooting
+## Troubleshooting
 
 ### XVF3800 LEDs flash once then turn off
 
@@ -188,7 +185,7 @@ hexdump -C /tmp/test.wav | head -n 30
 
 **Solutions:**
 1. Try powering via USB instead of 5V header (connect USB while I2S wires attached)
-2. Check Pi's 5V rail: `vcgencmd measure_volts` — should be close to 5.0V
+2. Check Pi's 5V rail: `vcgencmd measure_volts` - should be close to 5.0V
 3. Use shorter/thicker wires for 5V/GND
 4. Try a different 5V source (USB charger via XVF's USB-C port)
 
@@ -207,7 +204,7 @@ cat /sys/kernel/debug/clk/clk_summary | grep -A2 clk_i2s
 
 **Solutions:**
 1. Verify BCLK (X0D37 → GPIO18) and LRCLK (X0D38 → GPIO19) wires
-2. Verify XVF3800 is actually running (LEDs on)
+2. Verify the XVF3800 is running (LEDs on)
 3. Check GPIO states: `raspi-gpio get 18-20`
 
 ### No ALSA card visible
@@ -239,7 +236,7 @@ sudo reboot
 
 ---
 
-## 🔄 Recovery: Enter Safe Mode
+## Recovering with safe mode
 
 If XVF3800 firmware is corrupted or unresponsive:
 
@@ -251,7 +248,7 @@ If XVF3800 firmware is corrupted or unresponsive:
 
 ---
 
-## 📋 Firmware Options
+## Firmware options
 
 | Firmware | Channels | Output |
 |----------|----------|--------|
@@ -266,7 +263,7 @@ If XVF3800 firmware is corrupted or unresponsive:
 
 ---
 
-## 📝 Quick Reference Commands
+## Quick reference commands
 
 ```bash
 # Check ALSA cards
@@ -293,7 +290,7 @@ dmesg | grep -iE 'i2s|asoc|simple.*card'
 
 ---
 
-## ✅ Checklist for New Board
+## Checklist for the new board
 
 - [ ] Flash I2S master firmware from PC (before connecting to Pi)
 - [ ] Verify LEDs stay on after USB disconnect
