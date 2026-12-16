@@ -39,6 +39,10 @@ def _semitones_to_pitch_offset(semitones: float) -> float:
     return semitones * float(os.getenv("TTS_PITCH_SCALE", "60.0"))
 
 
+# Shorter audio than one analysis window is returned as is by the pitch shift.
+_PITCH_MIN_SAMPLES = 2048
+
+
 class NemoTTSEngine:
     def __init__(self):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -54,6 +58,13 @@ class NemoTTSEngine:
         ).eval()
 
         self.sample_rate = int(getattr(self.hifigan, "sample_rate", 22050) or 22050)
+
+        # The first pitch shift loads librosa and takes seconds; pay that at start-up,
+        # not on the first reply that carries a mood.
+        try:
+            self._pitch_shift(np.zeros(_PITCH_MIN_SAMPLES * 2, dtype=np.float32), self.sample_rate, 1.0)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------
     # Helpers
@@ -156,18 +167,18 @@ class NemoTTSEngine:
         return default if val is None else float(val)
 
     @staticmethod
-    def _pitch_shift_resample(audio: np.ndarray, sr: int, semitones: float) -> np.ndarray:
-        """Shift pitch by resampling: resample to change pitch, then stretch back to original length."""
-        import scipy.signal as sig
-        ratio = 2.0 ** (semitones / 12.0)
-        # Resample to shifted length (changes pitch + duration)
-        new_len = int(round(len(audio) / ratio))
-        if new_len < 2:
+    def _pitch_shift(audio: np.ndarray, sr: int, semitones: float) -> np.ndarray:
+        """Shift the pitch by *semitones* and keep the duration.
+
+        A phase vocoder stretches the audio in time, then one resample brings it
+        back to the original length, which moves every frequency. Resampling
+        there and straight back, as this did before, returns the input unchanged.
+        """
+        if len(audio) < _PITCH_MIN_SAMPLES:
             return audio
-        shifted = sig.resample(audio, new_len).astype(np.float32)
-        # Resample back to original length (restores duration, keeps pitch)
-        restored = sig.resample(shifted, len(audio)).astype(np.float32)
-        return restored
+        import librosa
+        shifted = librosa.effects.pitch_shift(audio.astype(np.float32), sr=sr, n_steps=float(semitones))
+        return np.asarray(shifted, dtype=np.float32)
 
     # ------------------------------------------------------------
     # Main synthesis
@@ -194,10 +205,10 @@ class NemoTTSEngine:
 
         audio = audio.detach().cpu().numpy().squeeze().astype(np.float32)
 
-        # Apply pitch shift in audio domain via resampling (clean, no buzzing)
+        # Pitch shift in the audio domain (phase vocoder), after the vocoder
         pitch_semitones = self._f_or_default(opts.get("pitch_semitones"), float(os.getenv("TTS_PITCH_SEMITONES", "0.0")))
         if abs(pitch_semitones) > 0.05:
-            audio = self._pitch_shift_resample(audio, self.sample_rate, pitch_semitones)
+            audio = self._pitch_shift(audio, self.sample_rate, pitch_semitones)
 
         return audio
 

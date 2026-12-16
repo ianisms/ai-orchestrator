@@ -84,6 +84,44 @@ class TestSemitonesToPitchOffset:
 
 
 # ---------------------------------------------------------------------------
+# TestPitchShift
+# ---------------------------------------------------------------------------
+
+class TestPitchShift:
+    SR = 22050
+
+    def _tone(self, hz=200.0, seconds=1.5):
+        t = np.arange(int(self.SR * seconds)) / self.SR
+        return (0.5 * np.sin(2 * np.pi * hz * t)).astype(np.float32)
+
+    def _peak_hz(self, audio):
+        spectrum = np.abs(np.fft.rfft(audio * np.hanning(len(audio))))
+        return float(np.fft.rfftfreq(len(audio), 1 / self.SR)[int(np.argmax(spectrum))])
+
+    @pytest.mark.parametrize("semitones", [4.0, 1.5, -1.0, -1.8])
+    def test_fundamental_moves_by_the_requested_interval(self, semitones):
+        pytest.importorskip("librosa")
+        from server.engine import NemoTTSEngine
+        out = NemoTTSEngine._pitch_shift(self._tone(), self.SR, semitones)
+        expected = 200.0 * 2.0 ** (semitones / 12.0)
+        assert abs(self._peak_hz(out) - expected) < 2.0
+        assert abs(self._peak_hz(out) - 200.0) > 2.0
+
+    def test_duration_and_dtype_are_kept(self):
+        pytest.importorskip("librosa")
+        from server.engine import NemoTTSEngine
+        tone = self._tone()
+        out = NemoTTSEngine._pitch_shift(tone, self.SR, 2.0)
+        assert len(out) == len(tone)
+        assert out.dtype == np.float32
+
+    def test_very_short_audio_is_returned_unchanged(self):
+        from server.engine import NemoTTSEngine
+        short = self._tone(seconds=0.02)
+        assert NemoTTSEngine._pitch_shift(short, self.SR, 3.0) is short
+
+
+# ---------------------------------------------------------------------------
 # TestHighpass
 # ---------------------------------------------------------------------------
 
