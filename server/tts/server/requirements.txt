@@ -4,3 +4,4 @@ numpy
 nemo_text_processing==1.1.0
 scipy
 numba
+librosa

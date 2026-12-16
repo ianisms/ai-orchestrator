@@ -295,3 +295,39 @@ class TestParseProsodyUnclosedBrackets:
     def test_marker_after_stray_bracket_still_parses(self):
         segments = parse_prosody("a [ b [calm] c")
         assert any(s.mood == "calm" for s in segments)
+
+
+# ---------------------------------------------------------------------------
+# Markers separated by a space, and [default] after a mood
+# ---------------------------------------------------------------------------
+
+class TestMarkersSeparatedBySpace:
+    def test_pause_survives_a_following_marker(self):
+        segments = parse_prosody("Done. [pause:800] [calm] Good night.")
+        assert [s.text.strip() for s in segments] == ["Done.", "Good night."]
+        assert segments[1].pause_before_ms == 800
+        assert segments[1].mood == "calm"
+
+    def test_no_whitespace_only_segments(self):
+        segments = parse_prosody("[happy] [pause:300] \n [rate:1.1] Hi. [calm]   ")
+        assert len(segments) == 1
+        assert segments[0].text.strip() == "Hi."
+        assert segments[0].mood == "happy"
+        assert segments[0].pause_before_ms == 300
+        assert segments[0].overrides == {"speaking_rate": 1.1}
+
+
+class TestDefaultResetsMood:
+    def test_default_drops_keys_only_the_mood_set(self):
+        baseline = {"speaking_rate": 1.0}
+        presets = {"calm": {"speaking_rate": 0.9, "sentence_pause_ms": 350, "target_peak": 0.5}}
+        state = resolve_prosody(baseline, presets, ProsodySegment(text="a", mood="calm"), dict(baseline))
+        assert state["sentence_pause_ms"] == 350
+        state = resolve_prosody(baseline, presets, ProsodySegment(text="b", mood="default"), state)
+        assert state == {"speaking_rate": 1.0}
+
+    def test_default_keeps_overrides_of_its_own_segment(self):
+        baseline = {"speaking_rate": 1.0}
+        seg = ProsodySegment(text="b", mood="default", overrides={"pitch_semitones": 1.0})
+        state = resolve_prosody(baseline, {}, seg, {"speaking_rate": 0.8, "sentence_pause_ms": 350})
+        assert state == {"speaking_rate": 1.0, "pitch_semitones": 1.0}

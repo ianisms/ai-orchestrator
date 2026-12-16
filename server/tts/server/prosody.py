@@ -144,9 +144,14 @@ def parse_prosody(text: str) -> List[ProsodySegment]:
     text_buf: str = ""  # accumulates text (plain + invalid markers)
 
     def _flush_segment() -> None:
-        """Emit the buffered text as a segment if non-empty."""
+        """Emit the buffered text as a segment, unless it is only whitespace.
+
+        The space between two markers stays in the buffer for the next segment:
+        as a segment of its own it would take the pending pause and mood and
+        then produce no audio, so both would be lost.
+        """
         nonlocal text_buf, pending_mood, pending_overrides, pending_pause
-        if text_buf:
+        if text_buf.strip():
             segments.append(ProsodySegment(
                 text=text_buf,
                 mood=pending_mood,
@@ -215,7 +220,9 @@ def resolve_prosody(
 
     # --- mood handling ---
     if segment.mood == "default":
-        state.update(baseline)
+        # Replace, not update: a key that only the mood set (the baseline holds
+        # just what the request passed) must not outlive the mood.
+        state = dict(baseline)
     elif segment.mood is not None and segment.mood in mood_presets:
         state = dict(baseline)
         state.update(mood_presets[segment.mood])
