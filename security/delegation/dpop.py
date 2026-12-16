@@ -141,7 +141,9 @@ class ReplayCache:
 
     def prune(self) -> None:
         now = int(self.clock())
-        for jti in [j for j, exp in self._seen.items() if exp <= now]:
+        # exp < now, not <=: at now == exp the proof still passes the age check
+        # (now - iat == max_age), so its jti must still be remembered.
+        for jti in [j for j, exp in self._seen.items() if exp < now]:
             del self._seen[jti]
 
     def check_and_add(self, jti: str, expires: int) -> bool:
@@ -221,17 +223,23 @@ def verify_proof(
                 "verify_nbf": False,
             },
         )
-    except (jwt.InvalidTokenError, ValueError) as e:
+    except (jwt.PyJWTError, ValueError, TypeError, KeyError) as e:
+        # PyJWTError, not InvalidTokenError: a malformed header jwk raises
+        # InvalidKeyError, which is not a token error. All of it is a refusal.
         raise DPoPError(f"proof signature or claims invalid: {e}")
 
     if claims["htm"] != htm:
         raise DPoPError(f"proof htm {claims['htm']!r} does not match request method {htm!r}")
-    if normalize_htu(str(claims["htu"])) != normalize_htu(htu):
+    try:
+        htu_matches = normalize_htu(str(claims["htu"])) == normalize_htu(htu)
+    except ValueError:
+        raise DPoPError("proof htu is not a URI")
+    if not htu_matches:
         raise DPoPError("proof htu does not match the request URI")
     now = int(clock())
     try:
         iat = int(claims["iat"])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise DPoPError("proof iat is not a number")
     if iat > now + skew_s:
         raise DPoPError("proof iat is in the future")
@@ -242,7 +250,11 @@ def verify_proof(
     if ath_of is not None:
         if "ath" not in claims:
             raise DPoPError("proof carries no ath for the presented token")
-        if claims["ath"] != ath(ath_of):
+        try:
+            expected_ath = ath(ath_of)
+        except UnicodeError:
+            raise DPoPError("presented token is not ASCII")
+        if claims["ath"] != expected_ath:
             raise DPoPError("proof ath does not match the presented token")
     jkt = thumbprint(jwk)
     if expected_jkt is not None and jkt != expected_jkt:
