@@ -65,6 +65,9 @@ def _apply_logging_level() -> None:
         logger.setLevel(level)
         for handler in logger.handlers:
             handler.setLevel(level)
+    # numba logs every compile step at DEBUG: about 28,000 lines at each start once
+    # librosa's functions are compiled for the pitch shift. Its warnings are enough.
+    logging.getLogger("numba").setLevel(max(level, logging.WARNING))
 
 
 def _load_mood_presets() -> dict[str, dict]:
