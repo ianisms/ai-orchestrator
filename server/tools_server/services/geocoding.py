@@ -28,12 +28,14 @@ def geocode_location(
     if not location:
         return None
     url = geocode_url.replace("{location}", quote_plus(location))
+    # The URL that goes to the log never has the key in it.
+    log_url = url.replace("{api_key}", "***")
     if "{api_key}" in url:
         if not api_key:
             return None
         url = url.replace("{api_key}", quote_plus(api_key))
     headers = {"User-Agent": user_agent}
-    _LOG.info("geocoding request url=%s user_agent=%s", url, user_agent)
+    _LOG.info("geocoding request url=%s user_agent=%s", log_url, user_agent)
     response = client.get(url, headers=headers)
     response.raise_for_status()
     data = response.json()

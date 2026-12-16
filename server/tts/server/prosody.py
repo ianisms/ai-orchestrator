@@ -46,7 +46,9 @@ _ESC_CLOSE = "\x00CLOSE\x00"
 
 # Matches [pause:N], [default], and [key:val ...] markers.
 # Inner content is captured in group 1.
-_MARKER_RE = re.compile(r"\[([^\]]+)\]")
+# "[" is excluded inside a marker: without that, text with many unclosed "[" made every
+# attempt scan to the end of the text (quadratic time).
+_MARKER_RE = re.compile(r"\[([^\[\]]+)\]")
 
 # ---------------------------------------------------------------------------
 # Marker parsing
