@@ -47,17 +47,17 @@ READ, WRITE, HIGH = "read", "write", "high"
 _RISKS = {READ, WRITE, HIGH}
 MODES = {"off", "monitor", "enforce"}
 
-# Home Assistant: which device classes make a turn-on/turn-off call high-risk.
-# In this deployment HassTurnOff on a lock unlocks it; HassTurnOn on a garage opens it.
-_HA_HIGH_RISK_NAME = re.compile(r"\b(lock|garage|alarm|door)\b", re.IGNORECASE)
+# Home Assistant: which device classes make a call that moves or switches a device high-risk.
+# In this deployment HassTurnOff on a lock unlocks it; HassTurnOn on a garage opens it, and so
+# does HassSetPosition. Plurals count: "All Locks" is every lock in the house.
+_HA_HIGH_RISK_NAME = re.compile(r"\b(locks?|garages?|alarms?|doors?)\b", re.IGNORECASE)
 _HA_HIGH_RISK_CLASSES = {"lock", "door", "garage", "alarm"}
 # Home Assistant 2026.9 put the domain in front of each tool name; the old names stay
 # listed so a gate config written for either naming still classifies correctly.
 _HA_SWITCH_TOOLS = {
-    "homeassistant__intent_HassTurnOn",
-    "homeassistant__intent_HassTurnOff",
-    "homeassistant__HassTurnOn",
-    "homeassistant__HassTurnOff",
+    f"homeassistant__{prefix}{name}"
+    for prefix in ("intent_", "")
+    for name in ("HassTurnOn", "HassTurnOff", "HassSetPosition", "HassStopMoving")
 }
 # Arguments that say what kind of device a call targets (old schema, then new schema).
 _HA_KIND_ARGS = ("device_classes", "device_class", "domain")

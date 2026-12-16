@@ -175,5 +175,37 @@ class StaleToolListTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.client._session, old_session)
 
 
+    async def _hang_then_count_repeats(self, **call_kw) -> tuple[str, int]:
+        """The long-lived session never answers; count how often the call is sent again."""
+        await self._connect(refresh_interval_s=0)
+        repeats = 0
+
+        async def never_answers(*_args, **_kwargs):
+            await asyncio.sleep(60)
+
+        async def one_off(name, arguments):
+            nonlocal repeats
+            repeats += 1
+            return types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+
+        self.client._session.send_request = never_answers  # type: ignore[method-assign]
+        self.client._call_tool_one_off = one_off  # type: ignore[method-assign]
+        text = await self.client.call_tool("alpha", {}, **call_kw)
+        return text, repeats
+
+    async def test_timed_out_call_is_not_sent_twice(self) -> None:
+        # The first request may have run on the tools server: a repeat would add the
+        # shopping list item, or apply the volume step, a second time.
+        text, repeats = await self._hang_then_count_repeats()
+        self.assertEqual(repeats, 0)
+        self.assertTrue(text.startswith("Tool error"), text)
+        self.assertIn("timed out", text)
+
+    async def test_timed_out_read_is_repeated_when_the_caller_allows_it(self) -> None:
+        text, repeats = await self._hang_then_count_repeats(retry_on_timeout=True)
+        self.assertEqual(repeats, 1)
+        self.assertEqual(text, "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

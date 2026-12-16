@@ -37,11 +37,16 @@ the tools server, same shape as before plus the new per-profile fields).
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import functools
 import json
 import logging
 import math
+import os
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -287,9 +292,28 @@ class Session:
 
 def _atomic_write(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    # One temporary name per writer: two processes must never share it.
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def profiles_lock_path(profiles_path: str | Path) -> Path:
+    """The lock file every writer of the profile file takes (the tools server uses the same name)."""
+    p = Path(profiles_path)
+    return p.with_suffix(p.suffix + ".lock")
+
+
+def _locked(method):
+    """Run a service method as one locked read-modify-write."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock():
+            return method(self, *args, **kwargs)
+    return wrapper
 
 
 def _load_json(path: Path, key: str) -> dict:
@@ -313,6 +337,35 @@ class VoiceEnrollmentService:
         self.profiles_path = Path(profiles_path)
         self.policy = policy
         self.clock = clock
+        self._thread_lock = threading.RLock()
+        self._lock_depth = 0
+        self._lock_file = None
+
+    @contextlib.contextmanager
+    def _lock(self):
+        """Hold the state lock for one read-modify-write.
+
+        The session and profile files are whole-file JSON, written by the
+        orchestrator's worker threads, the admin CLI and the tools server.
+        Without a lock a turn that read a session before an admin abort writes
+        its stale copy back and undoes the abort. Every public method takes the
+        lock and re-reads the files under it. Re-entrant within a thread.
+        """
+        with self._thread_lock:
+            if self._lock_depth == 0:
+                lock_path = profiles_lock_path(self.profiles_path)
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                self._lock_file = open(lock_path, "a+")
+                fcntl.flock(self._lock_file, fcntl.LOCK_EX)
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+                if self._lock_depth == 0:
+                    fcntl.flock(self._lock_file, fcntl.LOCK_UN)
+                    self._lock_file.close()
+                    self._lock_file = None
 
     # -- audit
 
@@ -347,6 +400,7 @@ class VoiceEnrollmentService:
         sessions[session.session_id] = session.to_json()
         self._save_sessions(sessions)
 
+    @_locked
     def get(self, session_id: str) -> Optional[Session]:
         raw = self._sessions().get(str(session_id))
         if not isinstance(raw, dict):
@@ -356,6 +410,7 @@ class VoiceEnrollmentService:
         except (KeyError, TypeError, ValueError):
             return None
 
+    @_locked
     def list(self) -> list[Session]:
         out = []
         for raw in self._sessions().values():
@@ -384,6 +439,7 @@ class VoiceEnrollmentService:
 
     # -- admin actions
 
+    @_locked
     def open(self, profile_id: str, display_name: str, opened_by: str, device_id: str,
              device_jkt: str = "", consent: str = "", prompts: Optional[list] = None,
              ttl_s: Optional[int] = None, replace: bool = False) -> Session:
@@ -415,6 +471,7 @@ class VoiceEnrollmentService:
                     expires_at=int(session.expires_at), prompts=len(chosen), replace=replace)
         return session
 
+    @_locked
     def abort(self, session_id: str, by: str = "admin", reason: str = "aborted by admin") -> Session:
         session = self.get(session_id)
         if session is None:
@@ -428,6 +485,7 @@ class VoiceEnrollmentService:
         self._audit("enrollment_aborted", session, by=by, reason=reason)
         return session
 
+    @_locked
     def revoke_profile(self, profile_id: str, by: str = "admin") -> bool:
         """Stop a profile from identifying anyone. The record stays, so the
         audit trail of what it did while live is not lost."""
@@ -445,6 +503,7 @@ class VoiceEnrollmentService:
 
     # -- the per-turn path (called by the orchestrator, never by the model)
 
+    @_locked
     def add_sample(self, session_id: str, *, device_id: str, device_jkt: str, transcript: str,
                    embedding: Optional[list], quality: Optional[dict], error: str = "") -> tuple[Session, str, bool]:
         """One turn of the enrollment conversation.

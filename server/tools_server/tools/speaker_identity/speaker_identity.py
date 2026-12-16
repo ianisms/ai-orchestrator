@@ -1,10 +1,13 @@
 import base64
+import contextlib
+import fcntl
 import io
 import json
 import logging
 import math
 import os
 import tempfile
+import threading
 import wave
 from pathlib import Path
 from typing import Annotated, Any, List
@@ -50,7 +53,38 @@ def _load_state(path: Path) -> dict[str, Any]:
 
 
 def _save_state(path: Path, state: dict[str, Any]) -> None:
-    path.write_text(json.dumps(state, ensure_ascii=True, indent=2), encoding="utf-8")
+    # Write a private temporary file and rename it: a reader never sees half a file.
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=True, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _state_lock(path: Path):
+    """The lock every writer of the profile file takes.
+
+    The orchestrator's enrollment service writes the same file under the same
+    lock name (<file>.lock). A change made here must be read, modified and
+    written under it, or it overwrites an enrollment or a revocation.
+    """
+    with open(path.with_suffix(path.suffix + ".lock"), "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _update_profiles(path: Path, change) -> Any:
+    """Apply change(profiles) to the stored profiles as one locked read-modify-write."""
+    with _state_lock(path):
+        state = _load_state(path)
+        result = change(state["profiles"])
+        _save_state(path, state)
+        return result
 
 
 def _as_json(payload: dict[str, Any]) -> str:
@@ -239,16 +273,13 @@ def register(server) -> List[str]:
             return log_tool_result(log, "speaker_identity", _as_json({"status": "ok", "profiles": items}))
 
         if action_value == "clear_enrollments":
-            _save_state(state_file, {"profiles": {}})
+            _update_profiles(state_file, lambda stored: stored.clear())
             return log_tool_result(log, "speaker_identity", _as_json({"status": "ok", "cleared": True}))
 
         if action_value == "delete_enrollment":
             if not pid:
                 return log_tool_result(log, "speaker_identity", _as_json({"status": "error", "message": "profile_id required"}))
-            existed = pid in profiles
-            profiles.pop(pid, None)
-            state["profiles"] = profiles
-            _save_state(state_file, state)
+            existed = _update_profiles(state_file, lambda stored: stored.pop(pid, None) is not None)
             return log_tool_result(log, "speaker_identity", _as_json({"status": "ok", "deleted": bool(existed), "profile_id": pid}))
 
         if action_value not in {"enroll", "identify", "verify"}:
@@ -279,16 +310,18 @@ def register(server) -> List[str]:
         if action_value == "enroll":
             if not pid:
                 return log_tool_result(log, "speaker_identity", _as_json({"status": "error", "message": "profile_id required"}))
-            entry = profiles.get(pid) if isinstance(profiles.get(pid), dict) else {}
-            samples_list = entry.get("samples") if isinstance(entry.get("samples"), list) else []
-            samples_list.append(emb)
-            if len(samples_list) > max_samples:
-                samples_list = samples_list[-max_samples:]
-            mean_emb = _average_embeddings(samples_list)
-            profiles[pid] = {"samples": samples_list, "mean_embedding": mean_emb}
-            state["profiles"] = profiles
-            _save_state(state_file, state)
-            return log_tool_result(log, "speaker_identity", _as_json({"status": "ok", "profile_id": pid, "samples": len(samples_list)}))
+            def _add_sample(stored: dict) -> int:
+                # The embedding took a while: the profiles are read again under the lock.
+                entry = stored.get(pid) if isinstance(stored.get(pid), dict) else {}
+                samples_list = entry.get("samples") if isinstance(entry.get("samples"), list) else []
+                samples_list.append(emb)
+                if len(samples_list) > max_samples:
+                    samples_list = samples_list[-max_samples:]
+                stored[pid] = {"samples": samples_list, "mean_embedding": _average_embeddings(samples_list)}
+                return len(samples_list)
+
+            count = _update_profiles(state_file, _add_sample)
+            return log_tool_result(log, "speaker_identity", _as_json({"status": "ok", "profile_id": pid, "samples": count}))
 
         if not profiles:
             return log_tool_result(log, "speaker_identity", _as_json({"status": "error", "message": "no enrollments"}))

@@ -196,7 +196,14 @@ class MCPToolClient:
                 self._logger.debug("MCP tools unchanged count=%d", len(tools))
             return True
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+    async def call_tool(self, name: str, arguments: dict[str, Any], *, retry_on_timeout: bool = False) -> str:
+        """Run one tool call and return its text.
+
+        retry_on_timeout: pass True only for a call that changes nothing. After a
+        timeout the first request may still be running, or may already have
+        finished, on the tools server; sending it again would add the list item
+        or apply the volume step twice.
+        """
         session = self._session
         if session is None:
             return "Tool error: tools server not connected"
@@ -221,6 +228,9 @@ class MCPToolClient:
                 timeout=timeout_s,
             )
         except asyncio.TimeoutError:
+            if not retry_on_timeout:
+                self._logger.warning("MCP tool call timeout; not repeated, it may have run: %s", name)
+                return f"Tool error: {name} timed out after {timeout_s:.0f} s; it may or may not have run"
             self._logger.warning("MCP tool call timeout; retrying with one-off session: %s", name)
             try:
                 result = await self._call_tool_one_off(name, arguments)

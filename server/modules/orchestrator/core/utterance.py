@@ -134,6 +134,7 @@ class _UtteranceState:
     text_task: Optional[asyncio.Task[object]] = None
     ingest_started_at: Optional[float] = None
     audio_tap: Optional[AudioTapQueue] = None
+    enrolling: Optional[bool] = None  # None: not looked up yet for this utterance
 
 
 def _tool_calls_from_content(content: str, allowed_tools: set[str]) -> list[dict[str, object]]:
@@ -594,9 +595,20 @@ class UtteranceRunner:
     def _device_verified(self) -> bool:
         return bool(self._device_jkt) and self._device_exp > time.time()
 
-    def _gate_config(self) -> Optional[GateConfig]:
+    def _tool_is_read(self, name: str, args: Optional[dict]) -> bool:
+        """True when the configured risk table says this call changes nothing.
+
+        Used for one thing: whether a timed-out call may be sent again. The table
+        is read whatever the gate mode is; an unknown tool counts as a write.
+        """
+        try:
+            return classify(name, args, self._gate_config(even_if_off=True)) == READ
+        except Exception:
+            return False
+
+    def _gate_config(self, even_if_off: bool = False) -> Optional[GateConfig]:
         mode = str(settings.VOICE_GATE_MODE or "monitor").strip().lower()
-        if mode == "off":
+        if mode == "off" and not even_if_off:
             return None
         return GateConfig.build(
             mode,
@@ -635,6 +647,7 @@ class UtteranceRunner:
                 tools_client.call_tool(
                     str(settings.VOICE_GATE_IDENTIFY_TOOL),
                     {"session_id": sid, "audio_id": aid},
+                    retry_on_timeout=True,
                 ),
                 timeout=max(1.0, float(settings.ORCH_TOOL_TIMEOUT_S)),
             )
@@ -815,6 +828,7 @@ class UtteranceRunner:
                             raw = await client.call_tool(
                                 _LOCATION_PREF_TOOL_NAME,
                                 self._location_pref_args(action="get_default"),
+                                retry_on_timeout=True,
                             )
                             payload = _extract_location_pref_payload(raw)
                             saved = str(payload.get("default_location") or "").strip()
@@ -948,7 +962,7 @@ class UtteranceRunner:
             if text.strip():
                 state.last_text = text
                 if request_partials and not is_final:
-                    self._start_prefetch(state, text.strip())
+                    await self._prefetch_unless_enrolling(state, text.strip())
 
             await send("transcript", {"turn_id": self._ensure_turn_id(state), "is_final": is_final, "text": text})
             if is_final and text.strip():
@@ -1051,6 +1065,16 @@ class UtteranceRunner:
         if not state.turn_id:
             state.turn_id = new_turn_id()
         return state.turn_id
+
+    async def _prefetch_unless_enrolling(self, state: _UtteranceState, text: str) -> None:
+        """Start the LLM early on a partial transcript, except during enrollment.
+
+        An enrollment turn is a sample, not a request: the model and the tools
+        must not run on it. The lookup is done once per utterance."""
+        if state.enrolling is None:
+            state.enrolling = (await self._open_enrollment(state.turn_id)) is not None
+        if not state.enrolling:
+            self._start_prefetch(state, text)
 
     def _start_prefetch(self, state: _UtteranceState, text: str) -> None:
         if state.prefetch_text == text and state.prefetch_task and not state.prefetch_task.done():
@@ -1206,6 +1230,7 @@ class UtteranceRunner:
                     query=text,
                     use_default_when_missing=True,
                 ),
+                retry_on_timeout=True,
             )
         except Exception as exc:
             self._log("warning", "location preference resolve failed", turn_id=turn_id, error=repr(exc))
@@ -1485,7 +1510,8 @@ class UtteranceRunner:
                         result = f"Tool not run (voice gate): {blocked_reason}."
                 if tools_client is not None and not validation_error and not blocked_reason:
                     try:
-                        result = await tools_client.call_tool(name, args)
+                        result = await tools_client.call_tool(
+                            name, args, retry_on_timeout=self._tool_is_read(name, args))
                         self._log(
                             "debug",
                             "tool execute complete",
@@ -1670,20 +1696,9 @@ class UtteranceRunner:
             return content2.strip(), storable_tool_msgs
         return tool_output_text, storable_tool_msgs
 
-    async def _enrollment_turn(
-        self,
-        text: str,
-        audio_ref: Optional[tuple[str, str]],
-        turn_id: str,
-    ) -> Optional[str]:
-        """If an enrollment session is open for this stream's device, consume the
-        turn as a sample and return what to say. None means: not enrolling.
-
-        The session is matched by the device identity the server verified on
-        the stream. With no device identity the turn is never an enrollment
-        turn, unless VOICE_ENROLLMENT_ALLOW_UNBOUND_DEVICE (development only)
-        lets a session opened for device "unbound" match any stream.
-        """
+    async def _open_enrollment(self, turn_id: str = "") -> Optional[tuple[object, str, str]]:
+        """The open enrollment session for this stream's device, with the device
+        it was matched on: (session, device_id, device_jkt). None: not enrolling."""
         svc = self._enrollment
         if svc is None:
             return None
@@ -1699,6 +1714,27 @@ class UtteranceRunner:
             return None
         if session is None:
             return None
+        return session, device_id, device_jkt
+
+    async def _enrollment_turn(
+        self,
+        text: str,
+        audio_ref: Optional[tuple[str, str]],
+        turn_id: str,
+    ) -> Optional[str]:
+        """If an enrollment session is open for this stream's device, consume the
+        turn as a sample and return what to say. None means: not enrolling.
+
+        The session is matched by the device identity the server verified on
+        the stream. With no device identity the turn is never an enrollment
+        turn, unless VOICE_ENROLLMENT_ALLOW_UNBOUND_DEVICE (development only)
+        lets a session opened for device "unbound" match any stream.
+        """
+        svc = self._enrollment
+        found = await self._open_enrollment(turn_id)
+        if svc is None or found is None:
+            return None
+        session, device_id, device_jkt = found
         if audio_ref is None:
             return "Voice enrollment needs the speaker's microphone. Please say the sentence out loud."
         embedding, quality, error = None, None, ""
@@ -1709,7 +1745,8 @@ class UtteranceRunner:
             sid, aid = audio_ref
             try:
                 raw = await asyncio.wait_for(
-                    tools_client.call_tool(str(settings.VOICE_ENROLLMENT_SAMPLE_TOOL), {"session_id": sid, "audio_id": aid}),
+                    tools_client.call_tool(str(settings.VOICE_ENROLLMENT_SAMPLE_TOOL), {"session_id": sid, "audio_id": aid},
+                                           retry_on_timeout=True),
                     timeout=max(1.0, float(settings.ORCH_TOOL_TIMEOUT_S)),
                 )
                 data = json.loads(raw) if raw else {}
@@ -1728,6 +1765,11 @@ class UtteranceRunner:
         except EnrollmentError as exc:
             self._log("warning", "enrollment sample refused", turn_id=turn_id, reason=str(exc))
             return "That enrollment session is no longer open."
+        except Exception as exc:
+            # A full disk, an unwritable state file or a malformed embedding must
+            # end in a spoken answer, not in a turn that never replies.
+            self._log("error", "enrollment sample failed", turn_id=turn_id, error=repr(exc))
+            return "Sorry, I could not save that sample. Please ask the admin to check the enrollment."
         self._log("info", "enrollment turn", turn_id=turn_id, session_id=session.session_id,
                   profile_id=session.profile_id, accepted=accepted, status=session.status,
                   samples=len(session.samples), device_id=device_id)
@@ -1753,7 +1795,12 @@ class UtteranceRunner:
         enrollment_reply = await self._enrollment_turn(text, audio_ref, turn_id)
         if enrollment_reply is not None:
             # An admin-run enrollment session owns this device: the turn is a sample,
-            # not a conversation. No model, no tools, no history.
+            # not a conversation. No model, no tools, no history. A prefetch that a
+            # partial transcript started would run both, so it is stopped here.
+            if prefetch_cancel:
+                prefetch_cancel.cancel()
+            if prefetch_task and not prefetch_task.done():
+                prefetch_task.cancel()
             await send("reply", {"turn_id": turn_id, "text": enrollment_reply, "is_final": True})
             if no_tts:
                 await send("state", {"phase": "IDLE", "turn_id": turn_id})

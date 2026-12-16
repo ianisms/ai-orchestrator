@@ -12,6 +12,8 @@ host; paths default to the host side of the /app/state mount.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import math
 import sys
@@ -34,6 +36,19 @@ def save(path: Path, key: str, value) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps({key: value}, ensure_ascii=True, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+@contextlib.contextmanager
+def profiles_lock(path: Path):
+    """The lock every writer of the profile file takes (<file>.lock), so an approval
+    here and an enrollment or revocation elsewhere do not overwrite each other."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(path.suffix + ".lock"), "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def average(vectors):
@@ -75,12 +90,13 @@ def main(argv=None):
         if not pid or not isinstance(emb, list) or not emb:
             print("pending item is malformed; not applied", file=sys.stderr)
             return 1
-        profiles = load(profiles_path, "profiles", {})
-        entry = profiles.get(pid) if isinstance(profiles.get(pid), dict) else {}
-        samples = entry.get("samples") if isinstance(entry.get("samples"), list) else []
-        samples = (samples + [emb])[-MAX_SAMPLES:]
-        profiles[pid] = {**entry, "samples": samples, "mean_embedding": average(samples)}
-        save(profiles_path, "profiles", profiles)
+        with profiles_lock(profiles_path):
+            profiles = load(profiles_path, "profiles", {})
+            entry = profiles.get(pid) if isinstance(profiles.get(pid), dict) else {}
+            samples = entry.get("samples") if isinstance(entry.get("samples"), list) else []
+            samples = (samples + [emb])[-MAX_SAMPLES:]
+            profiles[pid] = {**entry, "samples": samples, "mean_embedding": average(samples)}
+            save(profiles_path, "profiles", profiles)
         print(f"approved: {pid} now has {len(samples)} sample(s)")
     else:
         print(f"rejected: {item.get('profile_id')}")
