@@ -277,3 +277,21 @@ class TestResolveProsody:
         assert result["target_peak"] == 0.55  # baseline, not 0.6
         assert result["pitch_semitones"] == 3.0
         assert result["speaking_rate"] == 1.2
+
+
+class TestParseProsodyUnclosedBrackets:
+    """Many unclosed brackets must not make parsing slow (was quadratic: CodeQL py/polynomial-redos)."""
+
+    def test_many_unclosed_brackets_parse_fast(self):
+        import time
+
+        text = "[" * 40000 + " hello"
+        start = time.perf_counter()
+        segments = parse_prosody(text)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 1.0, f"parse took {elapsed:.2f}s"
+        assert "".join(s.text for s in segments).endswith("hello")
+
+    def test_marker_after_stray_bracket_still_parses(self):
+        segments = parse_prosody("a [ b [calm] c")
+        assert any(s.mood == "calm" for s in segments)

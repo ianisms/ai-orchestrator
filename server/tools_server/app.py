@@ -51,6 +51,10 @@ def _setup_logging() -> logging.Logger:
         format="%(asctime)s.%(msecs)03d %(levelname)s %(name)s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    # httpx logs every request URL at INFO, and several tool APIs carry their key in the
+    # query string (key=, appid=). Keep those lines out of the log at every LOG_LEVEL.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     return logging.getLogger("tools.server")
 
 
