@@ -45,9 +45,11 @@ class _FakeTools:
     def __init__(self, results: dict[str, str]):
         self.results = results
         self.calls: list[tuple[str, dict]] = []
+        self.retry_flags: dict[str, bool] = {}
 
-    async def call_tool(self, name, args):
+    async def call_tool(self, name, args, *, retry_on_timeout=False):
         self.calls.append((name, dict(args or {})))
+        self.retry_flags[name] = retry_on_timeout
         return self.results.get(name, "ok")
 
 
@@ -101,6 +103,12 @@ class ToolLoopTests(unittest.TestCase):
             for i, msg in enumerate(req["messages"]):
                 if i > 0:
                     self.assertNotEqual(msg.get("role"), "system", f"system message at index {i}")
+
+    def test_only_read_tools_may_be_repeated_after_a_timeout(self):
+        """A timed-out write may already have run: the tool loop must not ask for a repeat."""
+        _text, _stored, _requests, tools = self._run(
+            [self._call("current_time"), self._call("skip_song"), "Done."], direct=False)
+        self.assertEqual(tools.retry_flags, {"current_time": True, "skip_song": False})
 
     def test_no_tool_reply_is_returned_after_one_call(self):
         text, stored, requests, tools = self._run(["[warm] Hi there."])

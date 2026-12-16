@@ -282,3 +282,22 @@ def test_default_tool_risk_uses_live_ha_names():
     assert risk["homeassistant__homeassistant_GetLiveContext"] == READ
     assert risk["homeassistant__intent_HassTurnOn"] == WRITE
     assert risk["homeassistant__intent_HassTurnOff"] == WRITE
+
+
+@pytest.mark.parametrize("name", ["All Locks", "Garage Doors", "the alarms", "Back Doors"])
+def test_plural_device_names_are_high_risk(name):
+    """'All Locks' is every lock in the house: unlocking it is not a plain write."""
+    assert classify("homeassistant__intent_HassTurnOff", {"name": name}, cfg()) == HIGH
+    assert classify("homeassistant__intent_HassTurnOff", {"area": name}, cfg()) == HIGH
+
+
+@pytest.mark.parametrize("tool", [
+    "homeassistant__intent_HassSetPosition", "homeassistant__HassSetPosition",
+    "homeassistant__intent_HassStopMoving", "homeassistant__HassStopMoving",
+])
+def test_position_tools_on_a_garage_door_are_high_risk(tool):
+    """Opening a garage door through the position tool needs the same approval as HassTurnOn."""
+    assert classify(tool, {"name": "Garage Door", "position": 100}, cfg()) == HIGH
+    assert classify(tool, {"name": "Blinds", "device_class": ["garage"], "position": 100}, cfg()) == HIGH
+    assert classify(tool, {"name": "Living Room Blinds", "position": 50}, cfg()) == WRITE
+

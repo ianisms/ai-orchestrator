@@ -283,3 +283,52 @@ def test_evaluating_status_is_transient(svc):
     s = svc.open("alice", "Alice", "ian", "kitchen")
     s, _ = run_session(svc, s, ALICE, n=4)
     assert s.status != EVALUATING
+
+
+# ---- concurrent writers ----------------------------------------------------------
+
+def test_abort_during_a_sample_turn_is_not_undone(tmp_path):
+    """The admin CLI aborts while a sample turn is between its read and its write.
+
+    Both are whole-file read-modify-writes. Unlocked, the turn writes back the
+    copy it read before the abort and the session is open again.
+    """
+    import threading
+
+    policy = EnrollmentPolicy(min_samples=4, max_samples=6, floor=0.80)
+    paths = (tmp_path / "sessions.json", tmp_path / "speaker_identity.json")
+    orchestrator = VoiceEnrollmentService(*paths, policy=policy)
+    cli = VoiceEnrollmentService(*paths, policy=policy)
+    session = orchestrator.open("alice", "Alice", "admin", "kitchen", "jkt-k")
+
+    in_turn, abort_done = threading.Event(), threading.Event()
+    real_audit = orchestrator._audit
+
+    def audit(event, *a, **kw):
+        real_audit(event, *a, **kw)
+        if event == "enrollment_sample_accepted":   # read done, write still to come
+            in_turn.set()
+            abort_done.wait(0.5)                    # give the abort every chance to get in
+
+    orchestrator._audit = audit
+
+    def abort():
+        in_turn.wait(5)
+        cli.abort(session.session_id)
+        abort_done.set()
+
+    t = threading.Thread(target=abort)
+    t.start()
+    orchestrator.add_sample(session.session_id, device_id="kitchen", device_jkt="jkt-k",
+                            transcript=session.current_prompt(), embedding=sample_of(ALICE), quality=GOOD_Q)
+    t.join(5)
+    assert not t.is_alive()
+    assert cli.get(session.session_id).status == ABORTED
+    with pytest.raises(EnrollmentError):
+        orchestrator.add_sample(session.session_id, device_id="kitchen", device_jkt="jkt-k",
+                                transcript="x", embedding=sample_of(ALICE), quality=GOOD_Q)
+
+
+def test_writes_leave_no_temporary_files(svc, tmp_path):
+    svc.open("alice", "Alice", "admin", "kitchen", "jkt-k")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["sessions.json", "speaker_identity.json.lock"]
