@@ -461,3 +461,46 @@ def test_proving_verifier_matches_the_raw_verifier(http, sts):
     proof shape pass a plain UpstreamVerifier."""
     _, _, tool_tok = full_chain(http, sts)
     assert ProvingVerifier(sts, "tool-github").verify(tool_tok).jkt == present(raw_tool(sts), sts, tool_tok).jkt
+
+
+# ---- malformed input is a refusal, never an unhandled exception ---------------------
+
+def test_malformed_header_jwk_is_a_refusal():
+    key = generate_key()
+    url = "https://sts.test/token"
+    body = {"jti": "1", "htm": "POST", "htu": url, "iat": int(time.time())}
+    good = public_jwk(key)
+    for bad in (
+        {k: v for k, v in good.items() if k != "y"},      # a coordinate is missing
+        dict(good, x="AA"),                               # a coordinate of the wrong length
+        dict(good, x=7),                                  # not a string
+    ):
+        proof = jwt.encode(body, key, algorithm="ES256", headers={"typ": "dpop+jwt", "jwk": bad})
+        with pytest.raises(DPoPError):
+            verify_proof(proof, "POST", url)
+
+
+def test_malformed_claims_and_token_are_refusals():
+    key = generate_key()
+    url = "https://sts.test/token"
+    # The presented access token is not ASCII: its hash cannot be compared.
+    with pytest.raises(DPoPError):
+        verify_proof(make_proof(key, "POST", url, ath="x"), "POST", url, ath_of="tokén")
+    # An htu that is not a URL.
+    with pytest.raises(DPoPError):
+        verify_proof(make_proof(key, "POST", "https://[not-an-address/t"), "POST", url)
+
+
+def test_replay_at_the_exact_age_limit_is_refused():
+    """At now == iat + max_age the proof is still young enough to pass the age
+    check, so its jti must still be in the cache."""
+    now = [1_000_000.0]
+    cache = ReplayCache(clock=lambda: now[0])
+    key = generate_key()
+    p = make_proof(key, "POST", "https://x/t", now=int(now[0]))
+    verify_proof(p, "POST", "https://x/t", clock=lambda: now[0], max_age_s=60, seen=cache)
+    now[0] += 60
+    with pytest.raises(DPoPError, match="replay"):
+        verify_proof(p, "POST", "https://x/t", clock=lambda: now[0], max_age_s=60, seen=cache)
+    now[0] += 1
+    assert len(cache) == 0
